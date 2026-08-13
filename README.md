@@ -33,7 +33,9 @@ zig build run -- ~/Projects
 
 Click a rectangle and the outline expands to that file; select a row and the
 treemap outlines it. Hovering reads the full path and both sizes into the
-status bar.
+status bar. Click a column header to sort by it, again to reverse. Right-click
+anything, in either pane, for Reveal in Finder, Copy Path, Zoom Into, and Move
+to Trash.
 
 | | |
 |-|-|
@@ -230,12 +232,19 @@ Memory, for that 3.2M-file tree:
 | nodes | 167 MiB (48 bytes each) |
 | names | 65 MiB (19 bytes per node) |
 | display order | 14 MiB |
-| **retained** | **247 MiB** |
+| **tree** | **247 MiB** |
+| overhead | 27 MiB |
+| **resident** | **273 MiB** |
 
 Names are interned while walking, which cuts them from 103 MiB — filesystem
 names repeat enormously, since every bundle has a `Contents` and every package a
 `package.json`. The table is sharded by hash so sixteen workers rarely contend,
 and it is thrown away once the walk ends; it costs no measurable time.
+
+The intern table is page-backed rather than taken from the general-purpose
+allocator: it is large, short-lived and freed in one go, so its pages should
+return to the OS instead of sitting in a free list for the rest of the session.
+That alone cut overhead from 58 MiB to 27 MiB.
 
 The status bar reports *current* resident size rather than `ru_maxrss`, which is
 a high-water mark that never falls and would keep reporting a large scan's peak

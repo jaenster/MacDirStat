@@ -182,7 +182,7 @@ pub fn build(tree: *model.Tree) !void {
     tree.nodes.at(root).dir_count = 1;
 
     try materialize(tree, root, &home, 0);
-    tree.sortChildren(.physical);
+    tree.sortChildren(.{ .size = .physical }, false);
 }
 
 fn expandedCount(items: []const Item) u32 {

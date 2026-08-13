@@ -73,8 +73,11 @@ const layout = struct {
     const status_inset: f64 = 9;
     const status_busy_inset: f64 = 28;
     /// Widths of the two right-hand status panes, as WinDirStat divides them.
-    const status_size_pane: f64 = 210;
-    const status_memory_pane: f64 = 170;
+    /// Sized so the longest realistic reading ("On Disk: Σ 1.44 TiB",
+    /// "Memory: 486 MiB") fits with room to spare — a clipped unit turns a
+    /// number into a lie.
+    const status_size_pane: f64 = 230;
+    const status_memory_pane: f64 = 150;
     /// Height of the upper pane (outline + extensions) as a fraction.
     const top_fraction: f64 = 0.5;
     /// Width of the outline within the upper pane, as a fraction.
@@ -176,6 +179,8 @@ const State = struct {
 
     bundles_opaque: bool = true,
     metric: model.Metric = .physical,
+    sort_key: model.SortKey = .{ .size = .physical },
+    sort_ascending: bool = false,
 
     window: Id = null,
     outline: Id = null,
@@ -187,6 +192,7 @@ const State = struct {
     spinner: Id = null,
     delegate: Id = null,
 
+    context_menu: Id = null,
     map_image: CGImageRef = null,
     map_dirty: bool = true,
 
@@ -243,6 +249,7 @@ pub fn run(
     msg(void, app, "setDelegate:", .{state.delegate});
 
     installMenuBar(app);
+    state.context_menu = objc.retain(buildContextMenu());
     buildWindow();
 
     // Poll the scan from the main thread; the workers never touch AppKit.
@@ -302,6 +309,7 @@ fn registerClasses() void {
     d.addMethod("toggleMetric:", "v@:@", onToggleMetric);
     d.addMethod("revealInFinder:", "v@:@", onRevealInFinder);
     d.addMethod("moveToTrash:", "v@:@", onMoveToTrash);
+    d.addMethod("copyPath:", "v@:@", onCopyPath);
     d.addMethod("zoomIntoSelection:", "v@:@", onZoomIn);
     d.addMethod("zoomOut:", "v@:@", onZoomOut);
     d.addMethod("captureSnapshot:", "v@:@", onCaptureSnapshot);
@@ -311,6 +319,7 @@ fn registerClasses() void {
     d.addMethod("outlineView:isItemExpandable:", "B@:@@", outlineIsExpandable);
     d.addMethod("outlineView:objectValueForTableColumn:byItem:", "@@:@@@", outlineObjectValue);
     d.addMethod("outlineViewSelectionDidChange:", "v@:@", outlineSelectionChanged);
+    d.addMethod("outlineView:didClickTableColumn:", "v@:@@", outlineDidClickColumn);
     // Extension table data source.
     d.addMethod("numberOfRowsInTableView:", "q@:@", tableRowCount);
     d.addMethod("tableView:objectValueForTableColumn:row:", "@@:@@q", tableObjectValue);
@@ -323,6 +332,7 @@ fn registerClasses() void {
     v.addMethod("mouseMoved:", "v@:@", mapMouseMoved);
     v.addMethod("mouseExited:", "v@:@", mapMouseExited);
     v.addMethod("acceptsFirstResponder", "B@:", mapAcceptsFirstResponder);
+    v.addMethod("menuForEvent:", "@@:@", mapMenuForEvent);
     map_view_class = v.register();
 }
 
@@ -429,6 +439,7 @@ fn buildWindow() void {
         CGRect.make(0, 0, split_frame.size.width, split_frame.size.height - top_height),
     });
     installTracking(map);
+    msg(void, map, "setMenu:", .{state.context_menu});
     msg(void, outer, "addSubview:", .{map});
     state.map_view = map;
 
@@ -512,9 +523,33 @@ fn refreshStatusPanes() void {
         setPane(state.status_size, "On Disk: \u{03a3} 0 B");
     }
 
-    setPane(state.status_memory, std.fmt.bufPrint(&buf, "Memory Usage: {s}", .{
+    setPane(state.status_memory, std.fmt.bufPrint(&buf, "Memory: {s}", .{
         format.bytes(residentBytes(), &size_buf),
     }) catch "");
+}
+
+/// Right-click menu, shared by the outline and the map.
+fn buildContextMenu() Id {
+    const menu = msg(Id, objc.alloc("NSMenu"), "initWithTitle:", .{objc.str("Item")});
+    addTargetedItem(menu, "Reveal in Finder", "revealInFinder:", "");
+    addTargetedItem(menu, "Copy Path", "copyPath:", "");
+    addSeparator(menu);
+    addTargetedItem(menu, "Zoom Into This", "zoomIntoSelection:", "");
+    addSeparator(menu);
+    addTargetedItem(menu, "Move to Trash", "moveToTrash:", "");
+    return menu;
+}
+
+/// Right-clicking the map acts on whatever is under the pointer, so the click
+/// selects before the menu opens — otherwise the menu would target whatever
+/// happened to be selected before.
+fn mapMenuForEvent(view: Id, _: Sel, event: Id) callconv(.c) Id {
+    const index = nodeUnderMouse(view, event) orelse return null;
+    state.selected = index;
+    revealInOutline(index);
+    msg(void, view, "setNeedsDisplay:", .{true});
+    describeNode(index, "Selected");
+    return state.context_menu;
 }
 
 fn installTracking(view: Id) void {
@@ -593,6 +628,7 @@ fn buildOutline(frame: CGRect) Id {
     msg(void, outline, "setOutlineTableColumn:", .{name_column});
     msg(void, outline, "setDataSource:", .{state.delegate});
     msg(void, outline, "setDelegate:", .{state.delegate});
+    msg(void, outline, "setMenu:", .{state.context_menu});
 
     msg(void, scroll, "setDocumentView:", .{outline});
     state.outline = outline;
@@ -994,8 +1030,12 @@ fn onToggleBundles(_: Id, _: Sel, _: Id) callconv(.c) void {
 fn onToggleMetric(_: Id, _: Sel, _: Id) callconv(.c) void {
     state.metric = if (state.metric == .physical) .logical else .physical;
     if (state.phase == .ready) {
-        // Ranking, extension totals and the map all key off the metric.
-        state.treePtr().sortChildren(state.metric);
+        // Ranking, extension totals and the map all key off the metric. Only
+        // re-rank if the order was following the size, not some other column.
+        if (state.sort_key == .size) {
+            state.sort_key = .{ .size = state.metric };
+            state.treePtr().sortChildren(state.sort_key, state.sort_ascending);
+        }
         if (state.table) |*t| {
             t.deinit();
             state.table = null;
@@ -1061,13 +1101,37 @@ fn onMoveToTrash(_: Id, _: Sel, _: Id) callconv(.c) void {
     setStatus(if (ok) "Moved to Trash. Rescan to update sizes." else "Could not move that item to the Trash.");
 }
 
+/// The row a context-menu action applies to: whatever was right-clicked, or
+/// the selection when the menu was opened some other way.
+fn targetNode() u32 {
+    if (state.outline != null) {
+        const clicked = msg(NSInteger, state.outline, "clickedRow", .{});
+        if (clicked >= 0) {
+            const item = msg(Id, state.outline, "itemAtRow:", .{clicked});
+            const index = itemNode(item);
+            if (index != model.none) return index;
+        }
+    }
+    return state.selected;
+}
+
+fn onCopyPath(_: Id, _: Sel, _: Id) callconv(.c) void {
+    const path = selectedPath() orelse return;
+    const board = msg(Id, objc.getClass("NSPasteboard"), "generalPasteboard", .{});
+    msg(void, board, "clearContents", .{});
+    _ = msg(bool, board, "setString:forType:", .{ objc.strLen(path), objc.str("public.utf8-plain-text") });
+    setStatus("Path copied.");
+}
+
 fn selectedPath() ?[]const u8 {
     if (!state.hasTree()) return null;
     if (state.selected == model.none) return null;
+    const index = targetNode();
+    if (index == model.none) return null;
     const S = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
     };
-    return state.tree.?.pathOf(state.selected, &S.buf) catch null;
+    return state.tree.?.pathOf(index, &S.buf) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,6 +1215,52 @@ fn outlineObjectValue(_: Id, _: Sel, _: Id, column: Id, item: Id) callconv(.c) I
         return objc.strLen(format.count(tree.childCount(index), &buf));
     }
     return null;
+}
+
+/// Clicking a header sorts by it; clicking the current one reverses.
+fn outlineDidClickColumn(_: Id, _: Sel, _: Id, column: Id) callconv(.c) void {
+    if (!state.hasTree() or state.phase != .ready) return;
+    const identifier = objc.utf8(msg(Id, column, "identifier", .{}));
+
+    const key: model.SortKey = if (std.mem.eql(u8, identifier, "name"))
+        .name
+    else if (std.mem.eql(u8, identifier, "files"))
+        .files
+    else if (std.mem.eql(u8, identifier, "items"))
+        .items
+    else if (std.mem.eql(u8, identifier, "logical"))
+        .{ .size = .logical }
+    else
+        // Size proportion and percentage are the on-disk figure drawn twice.
+        .{ .size = .physical };
+
+    if (std.meta.eql(key, state.sort_key)) {
+        state.sort_ascending = !state.sort_ascending;
+    } else {
+        state.sort_key = key;
+        // Names read naturally A to Z; every other column is interesting from
+        // the largest end.
+        state.sort_ascending = key == .name;
+    }
+
+    state.treePtr().sortChildren(state.sort_key, state.sort_ascending);
+    showSortIndicator(column);
+    msg(void, state.outline, "reloadData", .{});
+    state.map_dirty = true;
+    msg(void, state.map_view, "setNeedsDisplay:", .{true});
+}
+
+fn showSortIndicator(column: Id) void {
+    // Clear the previous column's arrow before marking the new one.
+    const previous = msg(Id, state.outline, "highlightedTableColumn", .{});
+    if (previous != null) {
+        msg(void, state.outline, "setIndicatorImage:inTableColumn:", .{ @as(Id, null), previous });
+    }
+    msg(void, state.outline, "setHighlightedTableColumn:", .{column});
+    const image = msg(Id, objc.getClass("NSImage"), "imageNamed:", .{
+        objc.str(if (state.sort_ascending) "NSAscendingSortIndicator" else "NSDescendingSortIndicator"),
+    });
+    msg(void, state.outline, "setIndicatorImage:inTableColumn:", .{ image, column });
 }
 
 fn outlineSelectionChanged(_: Id, _: Sel, _: Id) callconv(.c) void {

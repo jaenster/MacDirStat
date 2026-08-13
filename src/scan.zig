@@ -141,9 +141,14 @@ const NameTable = struct {
 
     shards: [shard_count]Shard = @splat(.{}),
 
+    /// Page-backed on purpose: this table is large, short-lived, and freed in
+    /// one go, so its pages should go back to the OS rather than sit in a
+    /// general-purpose allocator's free lists for the rest of the session.
+    const allocator = std.heap.page_allocator;
+
     fn intern(
         self: *NameTable,
-        allocator: std.mem.Allocator,
+        _: std.mem.Allocator,
         tree: *Tree,
         name: []const u8,
     ) Tree.Name {
@@ -166,7 +171,7 @@ const NameTable = struct {
         return interned;
     }
 
-    fn deinit(self: *NameTable, allocator: std.mem.Allocator) void {
+    fn deinit(self: *NameTable, _: std.mem.Allocator) void {
         for (&self.shards) |*shard| shard.map.deinit(allocator);
     }
 
@@ -293,7 +298,7 @@ pub const Scanner = struct {
         self.allocator.free(self.threads);
         self.threads = &.{};
 
-        self.tree.sortChildren(.physical);
+        self.tree.sortChildren(.{ .size = .physical }, false);
         // Only needed while walking; the pool it points into stays.
         self.names.deinit(self.allocator);
         self.names = .{};

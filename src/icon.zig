@@ -64,7 +64,7 @@ pub fn writeIconset(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !v
     }
     tree.publishChildren(root, run, blocks.len);
     tree.propagate(root, .{ .logical = totalSize(), .physical = totalSize(), .files = blocks.len });
-    tree.sortChildren(.physical);
+    tree.sortChildren(.{ .size = .physical }, false);
 
     const entries = try gpa.alloc(extensions.Entry, blocks.len + 1);
     defer gpa.free(entries);

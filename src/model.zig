@@ -22,6 +22,15 @@ pub const none: u32 = std.math.maxInt(u32);
 /// image reports a terabyte while occupying a few dozen gigabytes.
 pub const Metric = enum { physical, logical };
 
+/// What the outline is ordered by. Size keys use `Metric`; the rest are the
+/// other columns a user can click.
+pub const SortKey = union(enum) {
+    size: Metric,
+    name,
+    files,
+    items,
+};
+
 pub const Kind = enum(u8) {
     dir = 0,
     file = 1,
@@ -168,8 +177,9 @@ pub const Tree = struct {
     root_path: []u8 = &.{},
     /// Device of the scan root; used to stop at mount points.
     root_dev: i32 = 0,
-    /// Metric the display order was built for.
-    sort_metric: Metric = .physical,
+    /// Key and direction the display order was built for.
+    sort_key: SortKey = .{ .size = .physical },
+    sort_ascending: bool = false,
     /// Whether `order` has been built. Until then children are displayed in
     /// directory order, since a scan in progress has no stable ranking.
     sorted: bool = false,
@@ -302,38 +312,59 @@ pub const Tree = struct {
 
     /// Build the display order for every directory. Call once the walk has
     /// finished, since it ranks on accumulated subtree size.
-    pub fn sortChildren(self: *Tree, metric: Metric) void {
+    pub fn sortChildren(self: *Tree, key: SortKey, ascending: bool) void {
         const nodes = self.nodes.items();
         if (!self.sorted) {
             _ = self.order.allocRun(nodes.len) orelse return;
         }
-        const ctx = SortContext{ .nodes = nodes, .metric = metric };
+        const ctx = SortContext{
+            .nodes = nodes,
+            .names = self.names.base,
+            .key = key,
+            .ascending = ascending,
+        };
         for (nodes) |n| {
             if (n.children_len == 0) continue;
             const slots = self.order.base[n.children_off .. n.children_off + n.children_len];
             for (slots, 0..) |*slot, k| slot.* = n.children_off + @as(u32, @intCast(k));
             std.sort.pdq(u32, slots, ctx, SortContext.lessThan);
         }
-        self.sort_metric = metric;
+        self.sort_key = key;
+        self.sort_ascending = ascending;
         self.sorted = true;
     }
 
-    const SortContext = struct {
+    pub const SortContext = struct {
         nodes: []Node,
-        metric: Metric,
+        names: [*]u8,
+        key: SortKey,
+        ascending: bool,
 
-        fn lessThan(self: SortContext, a: u32, b: u32) bool {
-            const sa = switch (self.metric) {
-                .physical => self.nodes[a].physical,
-                .logical => self.nodes[a].logical,
+        pub fn nameOf(self: SortContext, i: u32) []const u8 {
+            const n = self.nodes[i];
+            return self.names[n.name_off .. n.name_off + n.name_len];
+        }
+
+        /// Orders on the key alone: no direction, no tie-breaking.
+        pub fn compare(self: SortContext, a: u32, b: u32) std.math.Order {
+            return switch (self.key) {
+                .name => std.ascii.orderIgnoreCase(self.nameOf(a), self.nameOf(b)),
+                .files => std.math.order(self.nodes[a].file_count, self.nodes[b].file_count),
+                .items => std.math.order(self.nodes[a].children_len, self.nodes[b].children_len),
+                .size => |metric| switch (metric) {
+                    .physical => std.math.order(self.nodes[a].physical, self.nodes[b].physical),
+                    .logical => std.math.order(self.nodes[a].logical, self.nodes[b].logical),
+                },
             };
-            const sb = switch (self.metric) {
-                .physical => self.nodes[b].physical,
-                .logical => self.nodes[b].logical,
-            };
-            if (sa != sb) return sa > sb;
-            // Ties are common among empty files; keep directory order stable.
-            return a < b;
+        }
+
+        pub fn lessThan(self: SortContext, a: u32, b: u32) bool {
+            const order = self.compare(a, b);
+            // Ties break on index, never on direction. Flipping them too would
+            // make `lessThan(x, x)` true and break the ordering contract the
+            // sort relies on.
+            if (order == .eq) return a < b;
+            return if (self.ascending) order == .lt else order == .gt;
         }
     };
 
@@ -480,4 +511,58 @@ test "pathOf rebuilds an absolute path from the tree" {
     try std.testing.expectEqualStrings("/Users/x", try tree.pathOf(root, &buf));
     try std.testing.expectEqualStrings("/Users/x/Documents", try tree.pathOf(kids, &buf));
     try std.testing.expectEqualStrings("/Users/x/Documents/notes.txt", try tree.pathOf(grand, &buf));
+}
+
+test "sorting honours key, direction and ties" {
+    var tree = try Tree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const root = tree.nodes.allocRun(1).?;
+    tree.root = root;
+    tree.nodes.at(root).* = std.mem.zeroes(Node);
+    tree.nodes.at(root).parent = none;
+    tree.nodes.at(root).kind = .dir;
+
+    const sizes = [_]u64{ 50, 300, 300, 10 };
+    const names = [_][]const u8{ "delta", "alpha", "charlie", "bravo" };
+    const run = tree.nodes.allocRun(sizes.len).?;
+    for (sizes, names, 0..) |size, name, i| {
+        const index = run + @as(u32, @intCast(i));
+        const interned = tree.internName(name);
+        tree.nodes.at(index).* = std.mem.zeroes(Node);
+        tree.nodes.at(index).parent = root;
+        tree.nodes.at(index).kind = .file;
+        tree.nodes.at(index).physical = size;
+        tree.nodes.at(index).name_off = interned.off;
+        tree.nodes.at(index).name_len = interned.len;
+    }
+    tree.publishChildren(root, run, sizes.len);
+
+    tree.sortChildren(.{ .size = .physical }, false);
+    try std.testing.expectEqualStrings("alpha", tree.name(tree.sortedChild(root, 0)));
+    try std.testing.expectEqualStrings("charlie", tree.name(tree.sortedChild(root, 1)));
+    try std.testing.expectEqualStrings("delta", tree.name(tree.sortedChild(root, 2)));
+    try std.testing.expectEqualStrings("bravo", tree.name(tree.sortedChild(root, 3)));
+
+    tree.sortChildren(.{ .size = .physical }, true);
+    try std.testing.expectEqualStrings("bravo", tree.name(tree.sortedChild(root, 0)));
+    try std.testing.expectEqualStrings("delta", tree.name(tree.sortedChild(root, 1)));
+
+    tree.sortChildren(.name, true);
+    try std.testing.expectEqualStrings("alpha", tree.name(tree.sortedChild(root, 0)));
+    try std.testing.expectEqualStrings("bravo", tree.name(tree.sortedChild(root, 1)));
+    try std.testing.expectEqualStrings("charlie", tree.name(tree.sortedChild(root, 2)));
+    try std.testing.expectEqualStrings("delta", tree.name(tree.sortedChild(root, 3)));
+
+    tree.sortChildren(.name, false);
+    try std.testing.expectEqualStrings("delta", tree.name(tree.sortedChild(root, 0)));
+
+    // Comparing an element with itself must never report "less than".
+    const ctx = Tree.SortContext{
+        .nodes = tree.nodes.items(),
+        .names = tree.names.base,
+        .key = .{ .size = .physical },
+        .ascending = true,
+    };
+    try std.testing.expect(!ctx.lessThan(run, run));
 }

@@ -20,6 +20,25 @@ const model = @import("model.zig");
 const scan = @import("scan.zig");
 const format = @import("format.zig");
 const clock = @import("clock.zig");
+
+const MachTaskBasicInfo = extern struct {
+    virtual_size: u64,
+    resident_size: u64,
+    resident_size_max: u64,
+    user_time: [2]i32,
+    system_time: [2]i32,
+    policy: i32,
+    suspend_count: i32,
+};
+extern "c" fn mach_task_self() u32;
+extern "c" fn task_info(task: u32, flavor: u32, info: *anyopaque, count: *u32) c_int;
+
+fn rss() u64 {
+    var info: MachTaskBasicInfo = undefined;
+    var count: u32 = @sizeOf(MachTaskBasicInfo) / @sizeOf(u32);
+    if (task_info(mach_task_self(), 20, &info, &count) != 0) return 0;
+    return info.resident_size;
+}
 const extensions = @import("extensions.zig");
 const treemap = @import("treemap.zig");
 const png = @import("png.zig");
@@ -112,10 +131,12 @@ fn runCli(
     var scanner = scan.Scanner.init(gpa, &tree, .{ .exclude = exclude });
     defer scanner.deinit();
 
+    const rss_start = rss();
     const timer = clock.Timer.start();
     try scanner.start(path);
     scanner.finish();
     const elapsed_ns = timer.read();
+    const rss_scanned = rss();
 
     const root = tree.get(tree.root);
     var out_buf: [8192]u8 = undefined;
@@ -155,6 +176,21 @@ fn runCli(
 
     var table = try extensions.build(gpa, &tree, bundles_opaque, .physical);
     defer table.deinit();
+    const rss_table = rss();
+    {
+        var a: [32]u8 = undefined;
+        var b: [32]u8 = undefined;
+        var c: [32]u8 = undefined;
+        try w.print("rss       start {s} -> after scan {s} -> after extensions {s}\n", .{
+            format.bytes(rss_start, &a),
+            format.bytes(rss_scanned, &b),
+            format.bytes(rss_table, &c),
+        });
+        try w.print("overhead  {s} beyond the tree's {s}\n", .{
+            format.bytes(rss_table -| (tree.nodes.count() * @sizeOf(model.Node) + tree.names.count() + tree.order.count() * 4), &a),
+            format.bytes(tree.nodes.count() * @sizeOf(model.Node) + tree.names.count() + tree.order.count() * 4, &b),
+        });
+    }
 
     try w.writeAll("\ntop extensions\n");
     var shown: usize = 0;
