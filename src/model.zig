@@ -5,8 +5,8 @@
 //! directory before we ever descend into one of them. Two consequences fall
 //! out of that, and the rest of the program leans on both:
 //!
-//!   * a child's index is always greater than its parent's, so subtree sizes
-//!     aggregate in a single backwards pass with no recursion and no stack;
+//!   * a child's index is always greater than its parent's, so a run is always
+//!     written before anything descends into it;
 //!   * the treemap and the outline view address children as `off + i`, so
 //!     neither needs a per-node allocation.
 
@@ -14,6 +14,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const none: u32 = std.math.maxInt(u32);
+
+/// Which number drives sizes, sorting and the map.
+///
+/// Physical is the default: it is what the volume actually gives up. Logical
+/// counts what files claim, which sparse files inflate wildly — a Docker disk
+/// image reports a terabyte while occupying a few dozen gigabytes.
+pub const Metric = enum { physical, logical };
 
 pub const Kind = enum(u8) {
     dir = 0,
@@ -161,6 +168,11 @@ pub const Tree = struct {
     root_path: []u8 = &.{},
     /// Device of the scan root; used to stop at mount points.
     root_dev: i32 = 0,
+    /// Metric the display order was built for.
+    sort_metric: Metric = .physical,
+    /// Whether `order` has been built. Until then children are displayed in
+    /// directory order, since a scan in progress has no stable ranking.
+    sorted: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) !Tree {
@@ -199,8 +211,20 @@ pub const Tree = struct {
         return self.nodes.at(parent).children_off + i;
     }
 
+    /// Number of children visible to a reader.
+    ///
+    /// A worker fills a child run before publishing its length, and this loads
+    /// that length with acquire ordering, so a concurrent reader either sees no
+    /// children or sees fully written ones.
     pub fn childCount(self: *const Tree, i: u32) u32 {
-        return self.nodes.at(i).children_len;
+        return @atomicLoad(u32, &self.nodes.at(i).children_len, .acquire);
+    }
+
+    /// Publish a filled child run. Must be the last write a worker makes.
+    pub fn publishChildren(self: *Tree, i: u32, off: u32, len: u32) void {
+        const node = self.nodes.at(i);
+        node.children_off = off;
+        @atomicStore(u32, &node.children_len, len, .release);
     }
 
     /// Absolute filesystem path of a node, written into `buf`.
@@ -240,51 +264,117 @@ pub const Tree = struct {
         return buf[0..len];
     }
 
-    /// Propagate leaf sizes and counts up to every ancestor.
+    /// What a newly discovered batch of entries contributes to its ancestors.
+    pub const Delta = struct {
+        logical: u64 = 0,
+        physical: u64 = 0,
+        files: u32 = 0,
+        dirs: u32 = 0,
+
+        pub fn isZero(self: Delta) bool {
+            return self.logical == 0 and self.physical == 0 and
+                self.files == 0 and self.dirs == 0;
+        }
+    };
+
+    /// Add `delta` to `index` and every one of its ancestors.
     ///
-    /// Runs backwards over the node array. Because a directory is always
-    /// allocated before its children, index order is a topological order, so
-    /// one descending pass fully accumulates every subtree.
-    pub fn aggregate(self: *Tree) void {
-        const all = self.nodes.items();
-        var i: usize = all.len;
-        while (i > 1) {
-            i -= 1;
-            const child = all[i];
-            const p = child.parent;
-            if (p == none or p >= all.len) continue;
-            const parent = &all[p];
-            parent.logical += child.logical;
-            parent.physical += child.physical;
-            parent.file_count += child.file_count;
-            parent.dir_count += child.dir_count;
+    /// Totals accumulate as the walk discovers entries rather than in a pass at
+    /// the end, so every node holds a valid running total at all times and the
+    /// UI can draw a scan while it is still going. Ancestor chains are short,
+    /// and the adds are atomic because sibling directories are walked by
+    /// different threads.
+    pub fn propagate(self: *Tree, index: u32, delta: Delta) void {
+        if (delta.isZero()) return;
+        var cur = index;
+        while (cur != none) {
+            const node = self.nodes.at(cur);
+            if (delta.logical != 0) _ = @atomicRmw(u64, &node.logical, .Add, delta.logical, .monotonic);
+            if (delta.physical != 0) _ = @atomicRmw(u64, &node.physical, .Add, delta.physical, .monotonic);
+            if (delta.files != 0) _ = @atomicRmw(u32, &node.file_count, .Add, delta.files, .monotonic);
+            if (delta.dirs != 0) _ = @atomicRmw(u32, &node.dir_count, .Add, delta.dirs, .monotonic);
+            cur = node.parent;
         }
     }
 
-    /// Build the display order for every directory. Call after `aggregate`,
-    /// since it sorts on the accumulated subtree size.
-    pub fn sortChildren(self: *Tree) void {
+    /// Build the display order for every directory. Call once the walk has
+    /// finished, since it ranks on accumulated subtree size.
+    pub fn sortChildren(self: *Tree, metric: Metric) void {
         const nodes = self.nodes.items();
-        _ = self.order.allocRun(nodes.len) orelse return;
+        if (!self.sorted) {
+            _ = self.order.allocRun(nodes.len) orelse return;
+        }
+        const ctx = SortContext{ .nodes = nodes, .metric = metric };
         for (nodes) |n| {
             if (n.children_len == 0) continue;
             const slots = self.order.base[n.children_off .. n.children_off + n.children_len];
             for (slots, 0..) |*slot, k| slot.* = n.children_off + @as(u32, @intCast(k));
-            std.sort.pdq(u32, slots, nodes, descendingBySize);
+            std.sort.pdq(u32, slots, ctx, SortContext.lessThan);
         }
+        self.sort_metric = metric;
+        self.sorted = true;
     }
 
-    fn descendingBySize(nodes: []Node, a: u32, b: u32) bool {
-        const na = nodes[a];
-        const nb = nodes[b];
-        if (na.logical != nb.logical) return na.logical > nb.logical;
-        // Ties are common among empty files; keep directory order stable.
-        return a < b;
+    const SortContext = struct {
+        nodes: []Node,
+        metric: Metric,
+
+        fn lessThan(self: SortContext, a: u32, b: u32) bool {
+            const sa = switch (self.metric) {
+                .physical => self.nodes[a].physical,
+                .logical => self.nodes[a].logical,
+            };
+            const sb = switch (self.metric) {
+                .physical => self.nodes[b].physical,
+                .logical => self.nodes[b].logical,
+            };
+            if (sa != sb) return sa > sb;
+            // Ties are common among empty files; keep directory order stable.
+            return a < b;
+        }
+    };
+
+    /// Totals read atomically, so the UI can display a tree that worker
+    /// threads are still adding to.
+    pub const Totals = struct {
+        logical: u64,
+        physical: u64,
+        files: u32,
+        dirs: u32,
+    };
+
+    pub fn sizeFor(self: *const Tree, index: u32, metric: Metric) u64 {
+        const node = self.nodes.at(index);
+        return switch (metric) {
+            .physical => @atomicLoad(u64, &node.physical, .monotonic),
+            .logical => @atomicLoad(u64, &node.logical, .monotonic),
+        };
+    }
+
+    pub fn totalsOf(self: *const Tree, index: u32) Totals {
+        const node = self.nodes.at(index);
+        return .{
+            .logical = @atomicLoad(u64, &node.logical, .monotonic),
+            .physical = @atomicLoad(u64, &node.physical, .monotonic),
+            .files = @atomicLoad(u32, &node.file_count, .monotonic),
+            .dirs = @atomicLoad(u32, &node.dir_count, .monotonic),
+        };
+    }
+
+    /// The whole display-order run for a directory, or null while unsorted.
+    pub fn orderSlice(self: *const Tree, parent: u32) ?[]const u32 {
+        if (!self.sorted) return null;
+        const n = self.nodes.at(parent);
+        return self.order.base[n.children_off .. n.children_off + n.children_len];
     }
 
     /// `i`-th child of `parent` in display order (largest first).
+    ///
+    /// Falls back to directory order while a scan is running: sizes are still
+    /// moving, so there is no ranking to honour yet.
     pub fn sortedChild(self: *const Tree, parent: u32, i: u32) u32 {
         const n = self.nodes.at(parent);
+        if (!self.sorted) return n.children_off + i;
         return self.order.base[n.children_off + i];
     }
 };
@@ -307,54 +397,51 @@ test "reserve refuses to overrun its reservation" {
     try std.testing.expectEqual(@as(usize, 16), r.count());
 }
 
-test "aggregate sums subtree sizes bottom up" {
+test "propagate accumulates into every ancestor" {
     var tree = try Tree.init(std.testing.allocator);
     defer tree.deinit();
 
-    // root -> [a(dir), f1(file 100)] ; a -> [f2(file 20), f3(file 5)]
+    // root -> a(dir) -> b(dir); files land at each level.
     const root = tree.nodes.allocRun(1).?;
     tree.root = root;
-    const l1 = tree.nodes.allocRun(2).?;
-    const l2 = tree.nodes.allocRun(2).?;
+    const a = tree.nodes.allocRun(1).?;
+    const b = tree.nodes.allocRun(1).?;
+    for ([_]u32{ root, a, b }) |i| tree.nodes.at(i).* = std.mem.zeroes(Node);
+    tree.nodes.at(root).parent = none;
+    tree.nodes.at(a).parent = root;
+    tree.nodes.at(b).parent = a;
 
-    tree.nodes.at(root).* = .{
-        .logical = 0,       .physical = 0,     .children_off = l1, .children_len = 2,
-        .parent = none,     .name_off = 0,     .name_len = 0,      .ext_id = 0,
-        .kind = .dir,       .flags = .{},      .depth = 0,         .file_count = 0,
-        .dir_count = 0,
-    };
-    tree.nodes.at(l1).* = .{
-        .logical = 0,       .physical = 0,     .children_off = l2, .children_len = 2,
-        .parent = root,     .name_off = 0,     .name_len = 0,      .ext_id = 0,
-        .kind = .dir,       .flags = .{},      .depth = 1,         .file_count = 0,
-        .dir_count = 1,
-    };
-    tree.nodes.at(l1 + 1).* = .{
-        .logical = 100,     .physical = 128,   .children_off = 0,  .children_len = 0,
-        .parent = root,     .name_off = 0,     .name_len = 0,      .ext_id = 0,
-        .kind = .file,      .flags = .{},      .depth = 1,         .file_count = 1,
-        .dir_count = 0,
-    };
-    tree.nodes.at(l2).* = .{
-        .logical = 20,      .physical = 32,    .children_off = 0,  .children_len = 0,
-        .parent = l1,       .name_off = 0,     .name_len = 0,      .ext_id = 0,
-        .kind = .file,      .flags = .{},      .depth = 2,         .file_count = 1,
-        .dir_count = 0,
-    };
-    tree.nodes.at(l2 + 1).* = .{
-        .logical = 5,       .physical = 8,     .children_off = 0,  .children_len = 0,
-        .parent = l1,       .name_off = 0,     .name_len = 0,      .ext_id = 0,
-        .kind = .file,      .flags = .{},      .depth = 2,         .file_count = 1,
-        .dir_count = 0,
-    };
-
-    tree.aggregate();
+    tree.propagate(a, .{ .logical = 100, .physical = 128, .files = 1, .dirs = 1 });
+    tree.propagate(b, .{ .logical = 25, .physical = 32, .files = 2, .dirs = 0 });
 
     try std.testing.expectEqual(@as(u64, 125), tree.get(root).logical);
-    try std.testing.expectEqual(@as(u64, 168), tree.get(root).physical);
+    try std.testing.expectEqual(@as(u64, 160), tree.get(root).physical);
     try std.testing.expectEqual(@as(u32, 3), tree.get(root).file_count);
-    try std.testing.expectEqual(@as(u64, 25), tree.get(l1).logical);
-    try std.testing.expectEqual(@as(u32, 2), tree.get(l1).file_count);
+    try std.testing.expectEqual(@as(u32, 1), tree.get(root).dir_count);
+
+    try std.testing.expectEqual(@as(u64, 125), tree.get(a).logical);
+    try std.testing.expectEqual(@as(u32, 3), tree.get(a).file_count);
+
+    // The deepest node only holds what was added at or below it.
+    try std.testing.expectEqual(@as(u64, 25), tree.get(b).logical);
+    try std.testing.expectEqual(@as(u32, 2), tree.get(b).file_count);
+}
+
+test "children are only visible once published" {
+    var tree = try Tree.init(std.testing.allocator);
+    defer tree.deinit();
+    const root = tree.nodes.allocRun(1).?;
+    tree.root = root;
+    tree.nodes.at(root).* = std.mem.zeroes(Node);
+
+    try std.testing.expectEqual(@as(u32, 0), tree.childCount(root));
+    const run = tree.nodes.allocRun(3).?;
+    // Still invisible: the run exists but has not been published.
+    try std.testing.expectEqual(@as(u32, 0), tree.childCount(root));
+    tree.publishChildren(root, run, 3);
+    try std.testing.expectEqual(@as(u32, 3), tree.childCount(root));
+    // Unsorted trees address children directly.
+    try std.testing.expectEqual(run + 1, tree.sortedChild(root, 1));
 }
 
 test "pathOf rebuilds an absolute path from the tree" {

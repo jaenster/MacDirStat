@@ -116,6 +116,7 @@ const State = struct {
     phase: Phase = .idle,
     scan_started_ns: u64 = 0,
     scan_ms: f64 = 0,
+    ticks: u32 = 0,
 
     /// Node the outline view and treemap agree is current.
     selected: u32 = model.none,
@@ -125,7 +126,7 @@ const State = struct {
     map_root: u32 = model.none,
 
     bundles_opaque: bool = true,
-    metric: treemap.Metric = .logical,
+    metric: model.Metric = .physical,
 
     window: Id = null,
     outline: Id = null,
@@ -377,8 +378,8 @@ const outline_columns = [_]Column{
     .{ .id = "name", .title = "Name", .width = 240 },
     .{ .id = "bar", .title = "Size Proportion", .width = 104 },
     .{ .id = "percent", .title = "Percentage", .width = 74, .right = true },
+    .{ .id = "physical", .title = "On Disk", .width = 84, .right = true },
     .{ .id = "logical", .title = "Logical", .width = 84, .right = true },
-    .{ .id = "physical", .title = "Physical", .width = 84, .right = true },
     .{ .id = "files", .title = "Files", .width = 60, .right = true },
     .{ .id = "items", .title = "Items", .width = 58, .right = true },
 };
@@ -506,7 +507,7 @@ fn installMenuBar(app: Id) void {
     addTargetedItem(view_menu, "Zoom Out", "zoomOut:", "[");
     addSeparator(view_menu);
     addTargetedItem(view_menu, "Look Inside Bundles", "toggleBundles:", "b");
-    addTargetedItem(view_menu, "Show Physical Size", "toggleMetric:", "p");
+    addTargetedItem(view_menu, "Size by Logical Instead of On-Disk", "toggleMetric:", "p");
     msg(void, view_item, "setSubmenu:", .{view_menu});
 
     const clean_item = objc.new("NSMenuItem");
@@ -556,12 +557,16 @@ fn startScan(path: []const u8) void {
     state.scan_started_ns = clock.nanos();
     state.selected = model.none;
     state.map_root = model.none;
+    state.ticks = 0;
 
     scanner.start(path) catch {
         setStatus("Could not open that folder.");
         releaseScan();
         return;
     };
+    // `start` is what assigns the root node, so the map can only be pointed at
+    // it afterwards.
+    state.map_root = state.tree.?.root;
     state.watcher = std.Thread.spawn(.{}, watchScan, .{scanner}) catch null;
     setBusy(true);
     setStatus("Measuring…");
@@ -602,7 +607,7 @@ fn finishScan() void {
         t.deinit();
         state.table = null;
     }
-    state.table = extensions.build(gpa, state.treePtr(), state.bundles_opaque) catch null;
+    state.table = extensions.build(gpa, state.treePtr(), state.bundles_opaque, state.metric) catch null;
     state.phase = .ready;
     setBusy(false);
     state.map_root = state.tree.?.root;
@@ -651,15 +656,15 @@ fn onCaptureSnapshot(_: Id, _: Sel, _: Id) callconv(.c) void {
 
 fn reportTotals() void {
     const tree = state.treePtr();
-    const root = tree.get(tree.root);
+    const root = tree.totalsOf(tree.root);
     var logical_buf: [32]u8 = undefined;
     var physical_buf: [32]u8 = undefined;
     var text: [512]u8 = undefined;
-    const line = std.fmt.bufPrintZ(&text, "{d} files in {d} folders  ·  logical {s}  ·  physical {s}  ·  scanned in {d:.1} s", .{
-        root.file_count,
-        root.dir_count,
-        format.bytes(root.logical, &logical_buf),
+    const line = std.fmt.bufPrintZ(&text, "{d} files in {d} folders  ·  {s} on disk  ·  {s} logical  ·  scanned in {d:.1} s", .{
+        root.files,
+        root.dirs,
         format.bytes(root.physical, &physical_buf),
+        format.bytes(root.logical, &logical_buf),
         state.scan_ms / 1000.0,
     }) catch return;
     setStatus(line);
@@ -732,13 +737,28 @@ fn onTick(_: Id, _: Sel, _: Id) callconv(.c) void {
             const scanner = state.scanner orelse return;
             var buf: [256]u8 = undefined;
             var size_buf: [32]u8 = undefined;
-            const line = std.fmt.bufPrintZ(&buf, "Measuring…   {d} folders   ·   {d} files   ·   {s}   ·   {d:.0} s", .{
+            // Report the same number the map is sized by, not the logical one.
+            const on_disk = if (state.tree) |*t| t.totalsOf(t.root).physical else 0;
+            const line = std.fmt.bufPrintZ(&buf, "Measuring…   {d} folders   ·   {d} files   ·   {s} on disk   ·   {d:.0} s", .{
                 scanner.progress.dirs.load(.monotonic),
                 scanner.progress.files.load(.monotonic),
-                format.bytes(scanner.progress.bytes.load(.monotonic), &size_buf),
+                format.bytes(on_disk, &size_buf),
                 @as(f64, @floatFromInt(clock.nanos() -| state.scan_started_ns)) / 1e9,
             }) catch return;
             setStatus(line);
+
+            // Redraw the partial tree a few times a second. Every tick would
+            // spend more time laying out the map than walking the disk.
+            state.ticks += 1;
+            if (state.ticks % 3 == 0) {
+                state.map_dirty = true;
+                msg(void, state.outline, "reloadData", .{});
+                if (state.tree) |*t| {
+                    if (t.childCount(t.root) != 0) {
+                        msg(void, state.outline, "expandItem:", .{nodeItem(t.root)});
+                    }
+                }
+            }
             msg(void, state.map_view, "setNeedsDisplay:", .{true});
         },
         .idle, .ready => {},
@@ -781,7 +801,7 @@ fn onToggleBundles(_: Id, _: Sel, _: Id) callconv(.c) void {
         t.deinit();
         state.table = null;
     }
-    state.table = extensions.build(state.gpa, state.treePtr(), state.bundles_opaque) catch null;
+    state.table = extensions.build(state.gpa, state.treePtr(), state.bundles_opaque, state.metric) catch null;
     state.map_dirty = true;
     msg(void, state.outline, "reloadData", .{});
     msg(void, state.ext_table, "reloadData", .{});
@@ -789,9 +809,24 @@ fn onToggleBundles(_: Id, _: Sel, _: Id) callconv(.c) void {
 }
 
 fn onToggleMetric(_: Id, _: Sel, _: Id) callconv(.c) void {
-    state.metric = if (state.metric == .logical) .physical else .logical;
+    state.metric = if (state.metric == .physical) .logical else .physical;
+    if (state.phase == .ready) {
+        // Ranking, extension totals and the map all key off the metric.
+        state.treePtr().sortChildren(state.metric);
+        if (state.table) |*t| {
+            t.deinit();
+            state.table = null;
+        }
+        state.table = extensions.build(state.gpa, state.treePtr(), state.bundles_opaque, state.metric) catch null;
+        msg(void, state.outline, "reloadData", .{});
+        msg(void, state.ext_table, "reloadData", .{});
+    }
     state.map_dirty = true;
     msg(void, state.map_view, "setNeedsDisplay:", .{true});
+    setStatus(if (state.metric == .physical)
+        "Sizing by physical size — what the volume actually gives up."
+    else
+        "Sizing by logical size — what files claim; sparse files look far larger than they are.");
 }
 
 fn onZoomIn(_: Id, _: Sel, _: Id) callconv(.c) void {
@@ -863,8 +898,8 @@ fn outlineNumberOfChildren(_: Id, _: Sel, _: Id, item: Id) callconv(.c) NSIntege
     const index = itemNode(item);
     if (index == model.none) return 0;
     const node = tree.get(index);
-    if (node.isLeafForDisplay(state.bundles_opaque)) return 0;
-    return @intCast(node.children_len);
+    if (node.kind != .dir or (state.bundles_opaque and node.flags.bundle)) return 0;
+    return @intCast(tree.childCount(index));
 }
 
 fn outlineChild(_: Id, _: Sel, _: Id, index: NSInteger, item: Id) callconv(.c) Id {
@@ -881,7 +916,10 @@ fn outlineIsExpandable(_: Id, _: Sel, _: Id, item: Id) callconv(.c) bool {
     if (!state.hasTree()) return false;
     const index = itemNode(item);
     if (index == model.none) return false;
-    return !state.treePtr().get(index).isLeafForDisplay(state.bundles_opaque);
+    const tree = state.treePtr();
+    const node = tree.get(index);
+    if (node.kind != .dir or (state.bundles_opaque and node.flags.bundle)) return false;
+    return tree.childCount(index) != 0;
 }
 
 fn outlineObjectValue(_: Id, _: Sel, _: Id, column: Id, item: Id) callconv(.c) Id {
@@ -890,12 +928,14 @@ fn outlineObjectValue(_: Id, _: Sel, _: Id, column: Id, item: Id) callconv(.c) I
     if (index == model.none) return null;
     const tree = state.treePtr();
     const node = tree.get(index);
+    const totals = tree.totalsOf(index);
     const identifier = objc.utf8(msg(Id, column, "identifier", .{}));
 
+    const own = tree.sizeFor(index, state.metric);
     const parent_total = blk: {
-        if (node.parent == model.none) break :blk node.logical;
-        const p = tree.get(node.parent).logical;
-        break :blk if (p == 0) node.logical else p;
+        if (node.parent == model.none) break :blk own;
+        const p = tree.sizeFor(node.parent, state.metric);
+        break :blk if (p == 0) own else p;
     };
 
     var buf: [512]u8 = undefined;
@@ -911,21 +951,21 @@ fn outlineObjectValue(_: Id, _: Sel, _: Id, column: Id, item: Id) callconv(.c) I
         const text = std.fmt.bufPrintZ(&name_buf, "{s}{s}", .{ name, suffix }) catch return null;
         return objc.str(text);
     } else if (std.mem.eql(u8, identifier, "bar")) {
-        const fraction = if (parent_total == 0) @as(f64, 0) else @as(f64, @floatFromInt(node.logical)) /
+        const fraction = if (parent_total == 0) @as(f64, 0) else @as(f64, @floatFromInt(own)) /
             @as(f64, @floatFromInt(parent_total));
         return msg(Id, objc.getClass("NSNumber"), "numberWithDouble:", .{fraction});
     } else if (std.mem.eql(u8, identifier, "percent")) {
-        return objc.strLen(format.percent(node.logical, parent_total, &buf));
+        return objc.strLen(format.percent(own, parent_total, &buf));
     } else if (std.mem.eql(u8, identifier, "logical")) {
-        return objc.strLen(format.bytes(node.logical, &buf));
+        return objc.strLen(format.bytes(totals.logical, &buf));
     } else if (std.mem.eql(u8, identifier, "physical")) {
-        return objc.strLen(format.bytes(node.physical, &buf));
+        return objc.strLen(format.bytes(totals.physical, &buf));
     } else if (std.mem.eql(u8, identifier, "files")) {
         if (node.kind != .dir) return objc.str("");
-        return objc.strLen(format.count(node.file_count, &buf));
+        return objc.strLen(format.count(totals.files, &buf));
     } else if (std.mem.eql(u8, identifier, "items")) {
         if (node.kind != .dir) return objc.str("");
-        return objc.strLen(format.count(node.children_len, &buf));
+        return objc.strLen(format.count(tree.childCount(index), &buf));
     }
     return null;
 }
@@ -946,14 +986,14 @@ fn describeNode(index: u32, comptime prefix: [:0]const u8) void {
     const tree = state.treePtr();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = tree.pathOf(index, &path_buf) catch tree.name(index);
-    const node = tree.get(index);
+    const totals = tree.totalsOf(index);
     var logical_buf: [32]u8 = undefined;
     var physical_buf: [32]u8 = undefined;
     var line: [2048]u8 = undefined;
-    const text = std.fmt.bufPrintZ(&line, prefix ++ ": {s}  ·  {s} logical  ·  {s} physical", .{
+    const text = std.fmt.bufPrintZ(&line, prefix ++ ": {s}  ·  {s} on disk  ·  {s} logical", .{
         path,
-        format.bytes(node.logical, &logical_buf),
-        format.bytes(node.physical, &physical_buf),
+        format.bytes(totals.physical, &physical_buf),
+        format.bytes(totals.logical, &logical_buf),
     }) catch return;
     setStatus(text);
 }
@@ -1034,7 +1074,12 @@ fn mapDrawRect(view: Id, _: Sel, _: CGRect) callconv(.c) void {
     CGContextSetRGBFillColor(ctx, 0.102, 0.110, 0.125, 1);
     CGContextFillRect(ctx, bounds);
 
-    if (!state.hasTree() or state.phase != .ready) {
+    const drawable = state.hasTree() and switch (state.phase) {
+        .ready => true,
+        .scanning => state.treePtr().childCount(state.tree.?.root) != 0,
+        .idle => false,
+    };
+    if (!drawable) {
         drawPlaceholder(bounds);
         return;
     }
@@ -1071,12 +1116,12 @@ fn drawPlaceholder(bounds: CGRect) void {
             const scanner = state.scanner orelse break :blk "Measuring…";
             break :blk std.fmt.bufPrintZ(
                 &buf,
-                "Measuring {s}…\n\n{d} folders   ·   {d} files   ·   {s} so far",
+                "Measuring {s}…\n\n{d} folders   ·   {d} files   ·   {s} on disk so far",
                 .{
                     if (state.tree) |t| std.fs.path.basename(t.root_path) else "",
                     scanner.progress.dirs.load(.monotonic),
                     scanner.progress.files.load(.monotonic),
-                    format.bytes(scanner.progress.bytes.load(.monotonic), &size_buf),
+                    format.bytes(if (state.tree) |*t| t.totalsOf(t.root).physical else 0, &size_buf),
                 },
             ) catch "Measuring…";
         },
@@ -1121,20 +1166,13 @@ fn ensureCanvas(px_w: u32, px_h: u32) void {
     if (!need_render) return;
 
     const canvas = &state.canvas.?;
-    if (state.table == null) return;
-    const table = &state.table.?;
+    const table: ?*const extensions.Table = if (state.table) |*t| t else null;
     var renderer = treemap.Renderer.init(gpa, state.treePtr(), table, canvas, .{
         .metric = state.metric,
         .bundles_opaque = state.bundles_opaque,
     });
     defer renderer.deinit();
     renderer.render(state.map_root) catch return;
-
-    // The renderer owns its cell list only until it is deinitialised; the
-    // selection outline needs them for as long as this image is on screen.
-    gpa.free(cell_store);
-    cell_store = gpa.dupe(treemap.Cell, renderer.cells.items) catch &.{};
-
     if (state.map_image) |old| CGImageRelease(old);
     state.map_image = makeImage(canvas);
     state.map_dirty = false;

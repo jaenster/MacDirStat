@@ -14,10 +14,10 @@ const extensions = @import("extensions.zig");
 const Tree = model.Tree;
 const Rgba = extensions.Rgba;
 
-pub const Metric = enum { logical, physical };
+pub const Metric = model.Metric;
 
 pub const Options = struct {
-    metric: Metric = .logical,
+    metric: Metric = .physical,
     /// Ridge height at the top level. Higher is glossier and more domed.
     cushion_height: f64 = 0.5,
     /// Ridge height multiplier per level of nesting.
@@ -123,7 +123,7 @@ pub const Canvas = struct {
 
 pub const Renderer = struct {
     tree: *const Tree,
-    table: *const extensions.Table,
+    table: ?*const extensions.Table,
     canvas: *Canvas,
     opts: Options,
     cells: std.ArrayList(Cell),
@@ -133,7 +133,7 @@ pub const Renderer = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         tree: *const Tree,
-        table: *const extensions.Table,
+        table: ?*const extensions.Table,
         canvas: *Canvas,
         opts: Options,
     ) Renderer {
@@ -173,11 +173,7 @@ pub const Renderer = struct {
     }
 
     fn sizeOf(self: *const Renderer, index: u32) u64 {
-        const node = self.tree.get(index);
-        return switch (self.opts.metric) {
-            .logical => node.logical,
-            .physical => node.physical,
-        };
+        return self.tree.sizeFor(index, self.opts.metric);
     }
 
     fn place(
@@ -209,24 +205,40 @@ pub const Renderer = struct {
     /// the row is then laid along the rectangle's shorter side, which is the
     /// step that keeps cells from degenerating into slivers.
     fn squarify(self: *Renderer, parent: u32, rect: RectF, surface: Surface, height: f64) Error!void {
-        const node = self.tree.get(parent);
-        const child_count = node.children_len;
+        const child_count = self.tree.childCount(parent);
         if (child_count == 0) return;
 
+        // A scan in progress has no ranking yet, and squarification depends on
+        // one: fed children in directory order it lays tiny ones first, which
+        // produces sub-pixel bands that swallow everything behind them. Sort
+        // what is about to be drawn. Only directories large enough to descend
+        // into get here, so this stays cheap.
+        var scratch: std.ArrayList(u32) = .empty;
+        defer scratch.deinit(self.allocator);
+        const order: []const u32 = self.tree.orderSlice(parent) orelse blk: {
+            try scratch.ensureTotalCapacity(self.allocator, child_count);
+            var i: u32 = 0;
+            while (i < child_count) : (i += 1) {
+                scratch.appendAssumeCapacity(self.tree.childIndex(parent, i));
+            }
+            std.sort.pdq(u32, scratch.items, Ranking{
+                .tree = self.tree,
+                .metric = self.opts.metric,
+            }, Ranking.lessThan);
+            break :blk scratch.items;
+        };
+
         var total: f64 = 0;
-        var i: u32 = 0;
-        while (i < child_count) : (i += 1) {
-            total += @floatFromInt(self.sizeOf(self.tree.sortedChild(parent, i)));
-        }
+        for (order) |child| total += @floatFromInt(self.sizeOf(child));
         if (total <= 0) return;
 
-        // Children are already sorted largest first, which squarification wants.
+        // Children are largest first, which squarification wants.
         const scale = rect.area() / total;
         var remaining = rect;
-        var start: u32 = 0;
+        var start: usize = 0;
 
-        while (start < child_count) {
-            const first_area = @as(f64, @floatFromInt(self.sizeOf(self.tree.sortedChild(parent, start)))) * scale;
+        while (start < order.len) {
+            const first_area = @as(f64, @floatFromInt(self.sizeOf(order[start]))) * scale;
             // Sorted descending, so once areas vanish everything after is invisible.
             if (first_area <= 0) break;
             if (remaining.w < 1 or remaining.h < 1) break;
@@ -238,8 +250,8 @@ pub const Renderer = struct {
             var best = std.math.inf(f64);
             var end = start;
 
-            while (end < child_count) {
-                const a = @as(f64, @floatFromInt(self.sizeOf(self.tree.sortedChild(parent, end)))) * scale;
+            while (end < order.len) {
+                const a = @as(f64, @floatFromInt(self.sizeOf(order[end]))) * scale;
                 if (a <= 0) break;
                 const sum = row_sum + a;
                 const lo = @min(row_min, a);
@@ -253,7 +265,7 @@ pub const Renderer = struct {
                 end += 1;
             }
 
-            remaining = try self.placeRow(parent, start, end, row_sum, scale, remaining, surface, height);
+            remaining = try self.placeRow(order, start, end, row_sum, scale, remaining, surface, height);
             start = end;
         }
     }
@@ -262,9 +274,9 @@ pub const Renderer = struct {
     /// the space left over for the next row.
     fn placeRow(
         self: *Renderer,
-        parent: u32,
-        start: u32,
-        end: u32,
+        order: []const u32,
+        start: usize,
+        end: usize,
         row_sum: f64,
         scale: f64,
         rect: RectF,
@@ -278,7 +290,7 @@ pub const Renderer = struct {
             var cursor = rect.x;
             var i = start;
             while (i < end) : (i += 1) {
-                const child = self.tree.sortedChild(parent, i);
+                const child = order[i];
                 const w = @as(f64, @floatFromInt(self.sizeOf(child))) * scale / band;
                 const cell = RectF{
                     .x = cursor,
@@ -297,7 +309,7 @@ pub const Renderer = struct {
         var cursor = rect.y;
         var i = start;
         while (i < end) : (i += 1) {
-            const child = self.tree.sortedChild(parent, i);
+            const child = order[i];
             const h = @as(f64, @floatFromInt(self.sizeOf(child))) * scale / band;
             const cell = RectF{
                 .x = rect.x,
@@ -362,7 +374,23 @@ pub const Renderer = struct {
     fn colorOf(self: *const Renderer, index: u32) Rgba {
         const node = self.tree.get(index);
         if (node.kind == .dir and !node.flags.bundle) return extensions.directory_color;
-        return self.table.colorFor(node.ext_id);
+        // Ranking only exists once the walk has finished. Until then colour by
+        // the extension itself, so a scan in progress still reads as a map
+        // rather than a grey field.
+        const table = self.table orelse return extensions.provisionalColor(self.tree.name(index));
+        return table.colorFor(node.ext_id);
+    }
+};
+
+const Ranking = struct {
+    tree: *const Tree,
+    metric: model.Metric,
+
+    fn lessThan(self: Ranking, a: u32, b: u32) bool {
+        const sa = self.tree.sizeFor(a, self.metric);
+        const sb = self.tree.sizeFor(b, self.metric);
+        if (sa != sb) return sa > sb;
+        return a < b;
     }
 };
 
@@ -413,7 +441,7 @@ test "render tiles the canvas and hit testing finds the drawn cells" {
     try scanner.start(root);
     scanner.finish();
 
-    var table = try extensions.build(allocator, &tree, true);
+    var table = try extensions.build(allocator, &tree, true, .physical);
     defer table.deinit();
 
     var canvas = try Canvas.init(allocator, 200, 100);

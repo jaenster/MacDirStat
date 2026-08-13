@@ -221,8 +221,7 @@ pub const Scanner = struct {
         self.allocator.free(self.threads);
         self.threads = &.{};
 
-        self.tree.aggregate();
-        self.tree.sortChildren();
+        self.tree.sortChildren(.physical);
         self.progress.finished.store(true, .release);
     }
 
@@ -423,12 +422,9 @@ fn scanDirectory(
     }
 
     const run = tree.nodes.allocRun(entries.items.len) orelse return error.OutOfNodes;
-    tree.get(index).children_off = run;
-    tree.get(index).children_len = @intCast(entries.items.len);
 
     subdirs.clearRetainingCapacity();
-    var files: u64 = 0;
-    var bytes: u64 = 0;
+    var delta = Tree.Delta{};
     for (entries.items, 0..) |e, i| {
         const child_index = run + @as(u32, @intCast(i));
         tree.nodes.at(child_index).* = .{
@@ -447,16 +443,23 @@ fn scanDirectory(
             .dir_count = if (e.kind == .dir) 1 else 0,
         };
         if (e.kind == .dir) {
+            delta.dirs += 1;
             try subdirs.append(self.allocator, child_index);
         } else {
-            files += 1;
-            bytes += e.logical;
+            delta.files += 1;
+            delta.logical += e.logical;
+            delta.physical += e.physical;
         }
     }
 
+    // Publish the run only once every child is written, then fold its totals
+    // into this directory and everything above it.
+    tree.publishChildren(index, run, @intCast(entries.items.len));
+    tree.propagate(index, delta);
+
     _ = self.progress.dirs.fetchAdd(1, .monotonic);
-    _ = self.progress.files.fetchAdd(files, .monotonic);
-    _ = self.progress.bytes.fetchAdd(bytes, .monotonic);
+    _ = self.progress.files.fetchAdd(delta.files, .monotonic);
+    _ = self.progress.bytes.fetchAdd(delta.logical, .monotonic);
 
     self.push(subdirs.items);
 }

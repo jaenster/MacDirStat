@@ -55,6 +55,17 @@ pub const other_id: u16 = 0;
 
 pub const max_name_len = 24;
 
+/// Colour for a file before the extension ranking exists, chosen by hashing the
+/// extension. Stable within a run, and replaced by the ranked colour once the
+/// scan completes.
+pub fn provisionalColor(name: []const u8) Rgba {
+    var buf: [max_name_len]u8 = undefined;
+    const ext = format.extensionOf(name, &buf);
+    if (ext.len == 0) return other_color;
+    const hash = std.hash.Wyhash.hash(0, ext);
+    return palette[hash % palette.len];
+}
+
 pub const Entry = struct {
     name_buf: [max_name_len]u8 = undefined,
     name_len: u8 = 0,
@@ -91,7 +102,12 @@ pub const Table = struct {
 ///
 /// Runs two passes over the node array: one to accumulate into a hash map, one
 /// to rewrite `ext_id` after ranking has permuted the table.
-pub fn build(allocator: std.mem.Allocator, tree: *model.Tree, bundles_opaque: bool) !Table {
+pub fn build(
+    allocator: std.mem.Allocator,
+    tree: *model.Tree,
+    bundles_opaque: bool,
+    metric: model.Metric,
+) !Table {
     var map: std.StringHashMapUnmanaged(u32) = .empty;
     defer map.deinit(allocator);
 
@@ -135,7 +151,10 @@ pub fn build(allocator: std.mem.Allocator, tree: *model.Tree, bundles_opaque: bo
             try list.append(allocator, entry);
         }
         const id = gop.value_ptr.*;
-        list.items[id].bytes += node.logical;
+        list.items[id].bytes += switch (metric) {
+            .physical => node.physical,
+            .logical => node.logical,
+        };
         list.items[id].count += 1;
         node.ext_id = @intCast(id);
     }
@@ -206,7 +225,7 @@ test "extension table ranks by total bytes and assigns palette colours" {
     try scanner.start(root);
     scanner.finish();
 
-    var table = try build(std.testing.allocator, &tree, true);
+    var table = try build(std.testing.allocator, &tree, true, .logical);
     defer table.deinit();
 
     try std.testing.expectEqualStrings(".bin", table.entries[1].name());

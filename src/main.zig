@@ -121,7 +121,7 @@ fn runCli(
         try w.print("rate      {d:.0} files/s\n", .{per_sec});
     }
 
-    var table = try extensions.build(gpa, &tree, bundles_opaque);
+    var table = try extensions.build(gpa, &tree, bundles_opaque, .physical);
     defer table.deinit();
 
     try w.writeAll("\ntop extensions\n");
@@ -133,7 +133,7 @@ fn runCli(
         try w.print("  {s:<10} {s:>10}  {s:>6}  {d} files\n", .{
             entry.name(),
             format.bytes(entry.bytes, &size_buf),
-            format.percent(entry.bytes, root.logical, &pct_buf),
+            format.percent(entry.bytes, root.physical, &pct_buf),
             entry.count,
         });
         shown += 1;
@@ -173,7 +173,7 @@ fn printTree(tree: *const model.Tree, index: u32, depth: u32, w: *std.Io.Writer)
     var size_buf: [32]u8 = undefined;
     try w.splatByteAll(' ', depth * 2);
     try w.print("{s:>10}  {s}{s}\n", .{
-        format.bytes(node.logical, &size_buf),
+        format.bytes(node.physical, &size_buf),
         tree.name(index),
         if (node.isDir()) "/" else "",
     });
