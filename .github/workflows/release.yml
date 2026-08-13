@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, without the leading v"
+        required: true
+        default: "0.0.0-test"
+
+# Must be macOS. Zig ships only libSystem for Darwin; AppKit, Foundation and
+# CoreGraphics come from Apple's SDK, which cannot be handed to a Linux runner.
+jobs:
+  release:
+    runs-on: macos-15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-0.16.0-${{ runner.arch }}
+
+      - name: Install Zig
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          curl -fsSL "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz" -o /tmp/zig.tar.xz
+          mkdir -p ~/zig
+          tar -xJf /tmp/zig.tar.xz -C ~/zig --strip-components=1
+
+      - run: echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A release that fails its own correctness check should not exist.
+      - name: Tests
+        run: zig build test --summary all
+
+      - name: Totals agree with the filesystem
+        run: |
+          set -eu
+          zig build
+          tools/make-sample-tree.sh "$RUNNER_TEMP/sample"
+          tools/verify-against-du.sh \
+            zig-out/MacDirStat.app/Contents/MacOS/macdirstat "$RUNNER_TEMP/sample"
+
+      - name: Build the app
+        run: tools/build-release.sh "${{ steps.version.outputs.value }}"
+
+      - name: Checksums
+        id: sums
+        run: |
+          set -eu
+          cd dist
+          shasum -a 256 *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "sha=$(awk '{print $1}' SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version="${{ steps.version.outputs.value }}"
+          notes="$RUNNER_TEMP/notes.md"
+          cat > "$notes" <<EOF
+          Disk usage as a treemap, for Apple Silicon Macs running macOS 12 or later.
+
+          ## Installing
+
+          Unzip and move **MacDirStat.app** to your Applications folder. Then, because
+          the app is ad-hoc signed rather than notarized, clear the quarantine flag
+          macOS puts on anything downloaded:
+
+          \`\`\`
+          xattr -dr com.apple.quarantine /Applications/MacDirStat.app
+          \`\`\`
+
+          Without that macOS reports the app as damaged. Notarizing instead of asking
+          you to run a command needs a paid Apple Developer account.
+
+          Most of \`~/Library\` stays invisible until MacDirStat has **Full Disk
+          Access** (System Settings ▸ Privacy & Security ▸ Full Disk Access). Scans
+          still work without it; the status line reports how many folders were skipped.
+
+          ## Checksum
+
+          \`\`\`
+          ${{ steps.sums.outputs.sha }}
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" \
+            --title "MacDirStat $version" \
+            --notes-file "$notes" \
+            dist/*.zip dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacDirStat-${{ steps.version.outputs.value }}
+          path: dist/*.zip
+          if-no-files-found: error

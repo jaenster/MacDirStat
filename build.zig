@@ -23,6 +23,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // Zig ships only libSystem for Darwin; AppKit and friends live in Apple's
+    // SDK, and it only auto-detects that for the *native* target. Building the
+    // other macOS architecture — which a universal release needs — therefore
+    // has to be pointed at the SDK explicitly.
+    if (target.result.os.tag.isDarwin() and !target.query.isNative()) {
+        const sdk = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \r\n");
+        mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
+        mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+    }
+
     mod.linkFramework("Foundation", .{});
     mod.linkFramework("AppKit", .{});
     mod.linkFramework("CoreGraphics", .{});

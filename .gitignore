@@ -9,5 +9,8 @@ zig-out/
 
 .idea
 
+# Release artifacts from tools/build-release.sh
+dist/
+
 # macOS
 .DS_Store

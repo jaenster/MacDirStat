@@ -13,6 +13,31 @@ directly: no Swift, no Xcode project, no dependencies.
 zig build run
 ```
 
+## Installing
+
+Download the zip from [Releases](../../releases), unzip, and move
+**MacDirStat.app** to your Applications folder. Then clear the quarantine flag
+macOS puts on anything downloaded:
+
+```
+xattr -dr com.apple.quarantine /Applications/MacDirStat.app
+```
+
+Without that macOS reports the app as damaged. The app is ad-hoc signed, not
+notarized, and notarizing instead of asking for that one command needs a paid
+Apple Developer account.
+
+Apple Silicon, macOS 12 or later. There is no Intel build: macOS 26 is the last
+release to run on Intel at all, so a universal binary would be weight for a
+machine on its way out — `zig build -Dtarget=x86_64-macos` still produces one.
+
+Building it yourself needs a Mac. Zig ships only libSystem for Darwin, and
+AppKit, Foundation and CoreGraphics come from Apple's SDK, which cannot be
+handed to a Linux runner; that is why CI builds on macOS despite Zig otherwise
+cross-compiling happily.
+
+## Building
+
 `zig build` produces a complete, ad-hoc signed `.app`: icon, `Info.plist`, and
 the standard application, Edit and Window menus. The signature matters beyond
 tidiness — without a stable one macOS treats every rebuild as a different

@@ -87,9 +87,17 @@ jobs:
           zig-out/MacDirStat.app/Contents/MacOS/macdirstat \
             --gui "$RUNNER_TEMP/SampleHome" --snapshot "$RUNNER_TEMP/window.png"
 
+      - name: Release build is packageable
+        run: |
+          set -eu
+          tools/build-release.sh ci
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/unpacked"
+          # The unpacked bundle must run, or the artifact is decoration.
+          "$RUNNER_TEMP/unpacked/MacDirStat.app/Contents/MacOS/macdirstat" --scan src | head -3
+
       - name: Upload app
         uses: actions/upload-artifact@v4
         with:
           name: MacDirStat-${{ github.sha }}
-          path: zig-out/MacDirStat.app
+          path: dist/*.zip
           if-no-files-found: error
