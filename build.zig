@@ -109,7 +109,7 @@ const info_plist =
     \\  <key>CFBundleIconFile</key>
     \\  <string>MacDirStat</string>
     \\  <key>CFBundleIdentifier</key>
-    \\  <string>info.stoots.macdirstat</string>
+    \\  <string>nl.typeguru.macdirstat</string>
     \\  <key>CFBundleInfoDictionaryVersion</key>
     \\  <string>6.0</string>
     \\  <key>CFBundleName</key>
