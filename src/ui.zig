@@ -467,12 +467,31 @@ fn setPane(field: Id, text: []const u8) void {
     msg(void, field, "setStringValue:", .{objc.str(line)});
 }
 
-/// Resident set size, which is what WinDirStat's third pane reports.
+const MachTaskBasicInfo = extern struct {
+    virtual_size: u64,
+    resident_size: u64,
+    resident_size_max: u64,
+    user_time: [2]i32,
+    system_time: [2]i32,
+    policy: i32,
+    suspend_count: i32,
+};
+
+extern "c" fn mach_task_self() u32;
+extern "c" fn task_info(task: u32, flavor: u32, info: *anyopaque, count: *u32) c_int;
+
+/// Current resident size.
+///
+/// Deliberately not `getrusage`'s `ru_maxrss`, which is the high-water mark and
+/// never falls: after a large scan it would keep reporting the peak long after
+/// the memory went back, which is exactly the misleading number a memory
+/// readout should not show.
 fn residentBytes() u64 {
-    var usage: std.c.rusage = undefined;
-    if (std.c.getrusage(std.c.rusage.SELF, &usage) != 0) return 0;
-    // ru_maxrss is already in bytes on Darwin, unlike Linux.
-    return @intCast(usage.maxrss);
+    const mach_task_basic_info: u32 = 20;
+    var info: MachTaskBasicInfo = undefined;
+    var count: u32 = @sizeOf(MachTaskBasicInfo) / @sizeOf(u32);
+    if (task_info(mach_task_self(), mach_task_basic_info, &info, &count) != 0) return 0;
+    return info.resident_size;
 }
 
 fn refreshStatusPanes() void {

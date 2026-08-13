@@ -200,7 +200,10 @@ pub const Tree = struct {
         return self.names.base[n.name_off .. n.name_off + n.name_len];
     }
 
-    pub fn internName(self: *Tree, bytes: []const u8) struct { off: u32, len: u16 } {
+    /// A span in the name pool.
+    pub const Name = struct { off: u32, len: u16 };
+
+    pub fn internName(self: *Tree, bytes: []const u8) Name {
         const clipped = bytes[0..@min(bytes.len, std.math.maxInt(u16))];
         const off = self.names.allocRun(clipped.len) orelse return .{ .off = 0, .len = 0 };
         @memcpy(self.names.base[off .. off + clipped.len], clipped);

@@ -118,6 +118,65 @@ pub fn isBundleName(name: []const u8) bool {
     return false;
 }
 
+/// Interns entry names into the tree's name pool.
+///
+/// Filesystem names repeat enormously — every bundle has a `Contents`, every
+/// package a `package.json` — and storing each occurrence separately made names
+/// the second largest cost in a scan, ahead of everything but the nodes.
+///
+/// Sharded by hash: a name always lands in the same shard, so one lock per
+/// shard is enough to guarantee a single allocation per distinct name, while
+/// sixteen workers rarely contend on the same one. Keys point into the pool
+/// itself, so the table stores no strings of its own.
+const NameTable = struct {
+    const shard_count = 64;
+
+    /// Keyed by the name's full 64-bit hash rather than by the string, which
+    /// halves the table's own footprint. A hit is confirmed by comparing the
+    /// pooled bytes, so a collision costs a duplicate entry, never a wrong name.
+    const Shard = struct {
+        mutex: sync.Mutex = .{},
+        map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    };
+
+    shards: [shard_count]Shard = @splat(.{}),
+
+    fn intern(
+        self: *NameTable,
+        allocator: std.mem.Allocator,
+        tree: *Tree,
+        name: []const u8,
+    ) Tree.Name {
+        if (name.len > std.math.maxInt(u16)) return tree.internName(name);
+
+        const hash = std.hash.Wyhash.hash(0, name);
+        const shard = &self.shards[hash % shard_count];
+
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+
+        if (shard.map.get(hash)) |off| {
+            const stored = tree.names.base[off .. off + name.len];
+            if (std.mem.eql(u8, stored, name)) return .{ .off = off, .len = @intCast(name.len) };
+            // Collision: store a private copy rather than alias another name.
+            return tree.internName(name);
+        }
+        const interned = tree.internName(name);
+        shard.map.put(allocator, hash, interned.off) catch {};
+        return interned;
+    }
+
+    fn deinit(self: *NameTable, allocator: std.mem.Allocator) void {
+        for (&self.shards) |*shard| shard.map.deinit(allocator);
+    }
+
+    fn uniqueCount(self: *const NameTable) usize {
+        var total: usize = 0;
+        for (&self.shards) |*shard| total += shard.map.count();
+        return total;
+    }
+};
+
 /// Multiply-linked files already counted.
 ///
 /// Keyed on device as well as inode: inode numbers are only unique within a
@@ -157,12 +216,14 @@ pub const Scanner = struct {
     busy: usize = 0,
     threads: []std.Thread = &.{},
     links: LinkSet = .{},
+    names: NameTable = .{},
 
     pub fn init(allocator: std.mem.Allocator, tree: *Tree, opts: Options) Scanner {
         return .{ .allocator = allocator, .tree = tree, .opts = opts };
     }
 
     pub fn deinit(self: *Scanner) void {
+        self.names.deinit(self.allocator);
         self.links.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         if (self.threads.len != 0) self.allocator.free(self.threads);
@@ -233,6 +294,9 @@ pub const Scanner = struct {
         self.threads = &.{};
 
         self.tree.sortChildren(.physical);
+        // Only needed while walking; the pool it points into stays.
+        self.names.deinit(self.allocator);
+        self.names = .{};
         self.progress.finished.store(true, .release);
     }
 
@@ -419,7 +483,7 @@ fn scanDirectory(
             if (raw.len == 0 or std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
             if (self.isExcluded(raw)) continue;
 
-            const interned = tree.internName(raw);
+            const interned = self.names.intern(self.allocator, tree, raw);
             const kind = kindOf(objtype);
             try entries.append(self.allocator, .{
                 .name_off = interned.off,

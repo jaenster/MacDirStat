@@ -220,6 +220,23 @@ On macOS, [GrandPerspective](https://grandperspectiv.sourceforge.net/) and
 ## Measured
 
 `/Applications`, 540k files, 1.8 s — about 300k files/s warm. A home folder of
-4.5M files across 660k folders takes roughly 40 s and 220 MB for the tree.
-Rendering 20k visible cells takes under 4 ms, so resizing and zooming stay
-immediate.
+3.2M files across 455k folders takes about 19 s. Rendering 20k visible cells
+takes under 4 ms, so resizing and zooming stay immediate.
+
+Memory, for that 3.2M-file tree:
+
+| | |
+|-|-|
+| nodes | 167 MiB (48 bytes each) |
+| names | 65 MiB (19 bytes per node) |
+| display order | 14 MiB |
+| **retained** | **247 MiB** |
+
+Names are interned while walking, which cuts them from 103 MiB — filesystem
+names repeat enormously, since every bundle has a `Contents` and every package a
+`package.json`. The table is sharded by hash so sixteen workers rarely contend,
+and it is thrown away once the walk ends; it costs no measurable time.
+
+The status bar reports *current* resident size rather than `ru_maxrss`, which is
+a high-water mark that never falls and would keep reporting a large scan's peak
+long after the memory went back.
