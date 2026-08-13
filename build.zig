@@ -50,6 +50,19 @@ pub fn build(b: *std.Build) void {
     const install_plist = b.addInstallFile(plist_file, app_bundle ++ "/Contents/Info.plist");
     b.getInstallStep().dependOn(&install_plist.step);
 
+    // Ad-hoc sign the finished bundle. Without a stable signature macOS treats
+    // each rebuild as a different program, so a Full Disk Access grant — which
+    // this needs to measure ~/Library at all — would have to be given again
+    // every time.
+    const sign = b.addSystemCommand(&.{
+        "codesign", "--force", "--sign", "-",
+        b.pathJoin(&.{ b.install_prefix, app_bundle }),
+    });
+    sign.step.dependOn(&install_exe.step);
+    sign.step.dependOn(&install_plist.step);
+    sign.step.dependOn(&install_icon.step);
+    b.getInstallStep().dependOn(&sign.step);
+
     // The binary must run from inside the bundle so AppKit finds Info.plist and
     // the process gets a proper activation policy and TCC identity.
     const run = b.addSystemCommand(&.{
@@ -98,6 +111,10 @@ const info_plist =
     \\  <string>0.1.0</string>
     \\  <key>CFBundleVersion</key>
     \\  <string>1</string>
+    \\  <key>NSHumanReadableCopyright</key>
+    \\  <string>Disk usage as a treemap. After WinDirStat.</string>
+    \\  <key>LSApplicationCategoryType</key>
+    \\  <string>public.app-category.utilities</string>
     \\  <key>LSMinimumSystemVersion</key>
     \\  <string>12.0</string>
     \\  <key>NSHighResolutionCapable</key>

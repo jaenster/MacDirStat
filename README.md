@@ -13,6 +13,12 @@ directly: no Swift, no Xcode project, no dependencies.
 zig build run
 ```
 
+`zig build` produces a complete, ad-hoc signed `.app`: icon, `Info.plist`, and
+the standard application, Edit and Window menus. The signature matters beyond
+tidiness — without a stable one macOS treats every rebuild as a different
+program, so the Full Disk Access grant this needs to measure `~/Library` would
+have to be given again each time.
+
 Builds `ReleaseSafe` by default. The scanner does a great deal of index
 arithmetic over a hand-managed node array, and on this workload the bounds
 checks are free — the walk is bound by syscalls, not arithmetic:

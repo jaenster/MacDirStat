@@ -689,6 +689,25 @@ fn installMenuBar(app: Id) void {
     const app_menu = objc.new("NSMenu");
     addItem(app_menu, "About MacDirStat", "orderFrontStandardAboutPanel:", "");
     addSeparator(app_menu);
+    // Services, Hide and Quit are what makes the application menu feel like
+    // one rather than a stub with a Quit item.
+    const services_item = msg(Id, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{
+        objc.str("Services"), @as(Sel, null), objc.str(""),
+    });
+    const services_menu = objc.new("NSMenu");
+    msg(void, services_item, "setSubmenu:", .{services_menu});
+    msg(void, app_menu, "addItem:", .{services_item});
+    msg(void, app, "setServicesMenu:", .{services_menu});
+    addSeparator(app_menu);
+    addItem(app_menu, "Hide MacDirStat", "hide:", "h");
+    const hide_others = msg(Id, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{
+        objc.str("Hide Others"), objc.sel("hideOtherApplications:"), objc.str("h"),
+    });
+    // Command-Option-H, the standard equivalent.
+    msg(void, hide_others, "setKeyEquivalentModifierMask:", .{@as(NSUInteger, (1 << 20) | (1 << 19))});
+    msg(void, app_menu, "addItem:", .{hide_others});
+    addItem(app_menu, "Show All", "unhideAllApplications:", "");
+    addSeparator(app_menu);
     addItem(app_menu, "Quit MacDirStat", "terminate:", "q");
     msg(void, app_item, "setSubmenu:", .{app_menu});
 
@@ -710,12 +729,32 @@ fn installMenuBar(app: Id) void {
     addTargetedItem(view_menu, "Size by Logical Instead of On-Disk", "toggleMetric:", "p");
     msg(void, view_item, "setSubmenu:", .{view_menu});
 
+    const edit_item = objc.new("NSMenuItem");
+    msg(void, main_menu, "addItem:", .{edit_item});
+    const edit_menu = msg(Id, objc.alloc("NSMenu"), "initWithTitle:", .{objc.str("Edit")});
+    addItem(edit_menu, "Cut", "cut:", "x");
+    addItem(edit_menu, "Copy", "copy:", "c");
+    addItem(edit_menu, "Paste", "paste:", "v");
+    addItem(edit_menu, "Select All", "selectAll:", "a");
+    msg(void, edit_item, "setSubmenu:", .{edit_menu});
+
     const clean_item = objc.new("NSMenuItem");
     msg(void, main_menu, "addItem:", .{clean_item});
     const clean_menu = msg(Id, objc.alloc("NSMenu"), "initWithTitle:", .{objc.str("Clean Up")});
     addTargetedItem(clean_menu, "Reveal in Finder", "revealInFinder:", "e");
     addTargetedItem(clean_menu, "Move to Trash", "moveToTrash:", "\u{8}");
     msg(void, clean_item, "setSubmenu:", .{clean_menu});
+
+    const window_item = objc.new("NSMenuItem");
+    msg(void, main_menu, "addItem:", .{window_item});
+    const window_menu = msg(Id, objc.alloc("NSMenu"), "initWithTitle:", .{objc.str("Window")});
+    addItem(window_menu, "Minimize", "performMiniaturize:", "m");
+    addItem(window_menu, "Zoom", "performZoom:", "");
+    addSeparator(window_menu);
+    addItem(window_menu, "Bring All to Front", "arrangeInFront:", "");
+    msg(void, window_item, "setSubmenu:", .{window_menu});
+    // Lets AppKit keep the window list in it, which is what the menu is for.
+    msg(void, app, "setWindowsMenu:", .{window_menu});
 
     msg(void, app, "setMainMenu:", .{main_menu});
 }
