@@ -1,0 +1,9 @@
+# Build output and compiler cache
+zig-out/
+.zig-cache/
+
+# Rendered by --render / --snapshot
+*.png
+
+# macOS
+.DS_Store

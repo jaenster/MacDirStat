@@ -1,0 +1,182 @@
+const std = @import("std");
+
+const usage =
+    \\MacDirStat — disk usage as a treemap.
+    \\
+    \\  macdirstat [folder]              open the window, optionally scanning a folder
+    \\  macdirstat --scan <folder>       scan headlessly and print totals
+    \\    --tree                         also print the largest entries
+    \\    --render <out.png>             write the treemap to a PNG
+    \\    --width N --height N           size of that PNG
+    \\    --inside-bundles               descend into .app and other packages
+    \\  macdirstat --snapshot <out.png>  capture the window, then quit
+    \\
+;
+const objc = @import("objc.zig");
+const model = @import("model.zig");
+const scan = @import("scan.zig");
+const format = @import("format.zig");
+const clock = @import("clock.zig");
+const extensions = @import("extensions.zig");
+const treemap = @import("treemap.zig");
+const png = @import("png.zig");
+const ui = @import("ui.zig");
+
+const Id = objc.Id;
+const msg = objc.msgSend;
+
+const style_titled: objc.NSUInteger = 1 << 0;
+const style_closable: objc.NSUInteger = 1 << 1;
+const style_miniaturizable: objc.NSUInteger = 1 << 2;
+const style_resizable: objc.NSUInteger = 1 << 3;
+const backing_buffered: objc.NSUInteger = 2;
+const activation_policy_regular: objc.NSInteger = 0;
+
+pub fn main(init: std.process.Init) !void {
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+
+    var scan_path: ?[]const u8 = null;
+    var render_path: ?[]const u8 = null;
+    var want_tree = false;
+    var inside_bundles = false;
+    var snapshot_path: ?[]const u8 = null;
+    var gui_path: ?[]const u8 = null;
+    var width: u32 = 1180;
+    var height: u32 = 420;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--scan")) {
+            scan_path = args.next() orelse return error.MissingPath;
+        } else if (std.mem.eql(u8, arg, "--tree")) {
+            want_tree = true;
+        } else if (std.mem.eql(u8, arg, "--render")) {
+            render_path = args.next() orelse return error.MissingPath;
+        } else if (std.mem.eql(u8, arg, "--width")) {
+            width = try std.fmt.parseInt(u32, args.next() orelse return error.MissingValue, 10);
+        } else if (std.mem.eql(u8, arg, "--snapshot")) {
+            snapshot_path = args.next() orelse return error.MissingPath;
+        } else if (std.mem.eql(u8, arg, "--gui")) {
+            gui_path = args.next() orelse return error.MissingPath;
+        } else if (std.mem.eql(u8, arg, "--inside-bundles")) {
+            inside_bundles = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            std.debug.print("{s}", .{usage});
+            return;
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            gui_path = arg;
+        } else if (std.mem.eql(u8, arg, "--height")) {
+            height = try std.fmt.parseInt(u32, args.next() orelse return error.MissingValue, 10);
+        }
+    }
+
+    if (scan_path) |path| {
+        return runCli(init.gpa, init.io, path, want_tree, render_path, width, height, !inside_bundles);
+    }
+    try ui.run(init.gpa, gui_path, snapshot_path);
+}
+
+/// Headless scan, for checking totals against `du` and `find`.
+fn runCli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    want_tree: bool,
+    render_path: ?[]const u8,
+    width: u32,
+    height: u32,
+    bundles_opaque: bool,
+) !void {
+    var tree = try model.Tree.init(gpa);
+    defer tree.deinit();
+
+    var scanner = scan.Scanner.init(gpa, &tree, .{});
+    defer scanner.deinit();
+
+    const timer = clock.Timer.start();
+    try scanner.start(path);
+    scanner.finish();
+    const elapsed_ns = timer.read();
+
+    const root = tree.get(tree.root);
+    var out_buf: [8192]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const w = &stdout.interface;
+
+    var logical: [32]u8 = undefined;
+    var physical: [32]u8 = undefined;
+    try w.print("path      {s}\n", .{tree.root_path});
+    try w.print("logical   {s} ({d} bytes)\n", .{ format.bytes(root.logical, &logical), root.logical });
+    try w.print("physical  {s} ({d} bytes)\n", .{ format.bytes(root.physical, &physical), root.physical });
+    try w.print("files     {d}\n", .{root.file_count});
+    try w.print("dirs      {d}\n", .{root.dir_count});
+    try w.print("nodes     {d}\n", .{tree.nodes.count()});
+    try w.print("skipped   {d} unreadable\n", .{scanner.progress.unreadable.load(.acquire)});
+    try w.print("elapsed   {d:.2} ms\n", .{@as(f64, @floatFromInt(elapsed_ns)) / 1e6});
+    if (elapsed_ns > 0) {
+        const per_sec = @as(f64, @floatFromInt(root.file_count)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9);
+        try w.print("rate      {d:.0} files/s\n", .{per_sec});
+    }
+
+    var table = try extensions.build(gpa, &tree, bundles_opaque);
+    defer table.deinit();
+
+    try w.writeAll("\ntop extensions\n");
+    var shown: usize = 0;
+    for (table.entries[1..]) |entry| {
+        if (shown == 12) break;
+        var size_buf: [32]u8 = undefined;
+        var pct_buf: [16]u8 = undefined;
+        try w.print("  {s:<10} {s:>10}  {s:>6}  {d} files\n", .{
+            entry.name(),
+            format.bytes(entry.bytes, &size_buf),
+            format.percent(entry.bytes, root.logical, &pct_buf),
+            entry.count,
+        });
+        shown += 1;
+    }
+
+    if (render_path) |out_path| {
+        var canvas = try treemap.Canvas.init(gpa, width, height);
+        defer canvas.deinit();
+        var renderer = treemap.Renderer.init(gpa, &tree, &table, &canvas, .{ .bundles_opaque = bundles_opaque });
+        defer renderer.deinit();
+
+        const draw_timer = clock.Timer.start();
+        try renderer.render(tree.root);
+        const draw_ms = draw_timer.millis();
+
+        const bytes = try png.encode(gpa, canvas.pixels, width, height);
+        defer gpa.free(bytes);
+        var file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+
+        try w.print("\nrendered  {s} ({d}x{d}, {d} cells, {d:.1} ms)\n", .{
+            out_path, width, height, renderer.cells.items.len, draw_ms,
+        });
+    }
+
+    if (want_tree) {
+        try w.writeAll("\n");
+        try printTree(&tree, tree.root, 0, w);
+    }
+    try w.flush();
+}
+
+fn printTree(tree: *const model.Tree, index: u32, depth: u32, w: *std.Io.Writer) !void {
+    if (depth > 2) return;
+    const node = tree.get(index);
+    var size_buf: [32]u8 = undefined;
+    try w.splatByteAll(' ', depth * 2);
+    try w.print("{s:>10}  {s}{s}\n", .{
+        format.bytes(node.logical, &size_buf),
+        tree.name(index),
+        if (node.isDir()) "/" else "",
+    });
+    const shown = @min(node.children_len, 12);
+    var i: u32 = 0;
+    while (i < shown) : (i += 1) {
+        try printTree(tree, tree.sortedChild(index, i), depth + 1, w);
+    }
+}
+
