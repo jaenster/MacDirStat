@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Pinned deliberately. 0.16 moved a great deal of the standard library, and
+  # this code depends on where it landed.
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.arch }}
+
+      - name: Install Zig
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          case "$(uname -m)" in
+            arm64) arch=aarch64 ;;
+            *)     arch=x86_64 ;;
+          esac
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-${arch}-macos-${ZIG_VERSION}.tar.xz"
+          echo "fetching $url"
+          curl -fsSL "$url" -o /tmp/zig.tar.xz
+          mkdir -p ~/zig
+          tar -xJf /tmp/zig.tar.xz -C ~/zig --strip-components=1
+
+      - name: Add Zig to PATH
+        run: echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - run: zig version
+
+      - name: Unit tests
+        run: zig build test --summary all
+
+      - name: Build (ReleaseSafe)
+        run: zig build
+
+      - name: Check the bundle is complete
+        run: |
+          set -eu
+          app=zig-out/MacDirStat.app
+          test -x "$app/Contents/MacOS/macdirstat"
+          test -f "$app/Contents/Info.plist"
+          test -f "$app/Contents/Resources/MacDirStat.icns"
+          plutil -lint "$app/Contents/Info.plist"
+
+      # The failures worth catching are wrong numbers, not crashes, so compare
+      # the scanner against du and find on a tree containing the awkward cases.
+      - name: Totals agree with the filesystem
+        run: |
+          set -eu
+          tools/make-sample-tree.sh "$RUNNER_TEMP/SampleHome"
+          tools/verify-against-du.sh \
+            zig-out/MacDirStat.app/Contents/MacOS/macdirstat \
+            "$RUNNER_TEMP/SampleHome" \
+            "$RUNNER_TEMP/SampleHome/code" \
+            "$RUNNER_TEMP/SampleHome/Library"
+
+      - name: Headless render
+        run: |
+          set -eu
+          zig-out/MacDirStat.app/Contents/MacOS/macdirstat \
+            --scan "$RUNNER_TEMP/SampleHome" --tree
+          zig-out/MacDirStat.app/Contents/MacOS/macdirstat \
+            --scan "$RUNNER_TEMP/SampleHome" --render "$RUNNER_TEMP/map.png"
+          test -s "$RUNNER_TEMP/map.png"
+
+      # A window needs a session to draw into, which a runner does not have, so
+      # this is expected to fail there; it is the check to run locally.
+      - name: Window snapshot (informational)
+        continue-on-error: true
+        run: |
+          zig-out/MacDirStat.app/Contents/MacOS/macdirstat \
+            --gui "$RUNNER_TEMP/SampleHome" --snapshot "$RUNNER_TEMP/window.png"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacDirStat-${{ github.sha }}
+          path: zig-out/MacDirStat.app
+          if-no-files-found: error

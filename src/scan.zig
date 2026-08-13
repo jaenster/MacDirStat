@@ -84,6 +84,11 @@ pub const Options = struct {
     /// pull in every attached volume through /System/Volumes and /Volumes.
     cross_mounts: bool = false,
     threads: ?usize = null,
+    /// Entry names to skip, matched exactly at any depth. Intended for
+    /// producing screenshots of a real machine without putting private folder
+    /// names in them; it makes totals incomplete, so it is not a general
+    /// filtering feature.
+    exclude: []const []const u8 = &.{},
 };
 
 pub const Progress = struct {
@@ -113,18 +118,24 @@ pub fn isBundleName(name: []const u8) bool {
     return false;
 }
 
-/// Inode numbers of multiply-linked files already counted.
+/// Multiply-linked files already counted.
+///
+/// Keyed on device as well as inode: inode numbers are only unique within a
+/// volume, so with `cross_mounts` enabled an inode-only key would collide
+/// across volumes and silently zero an unrelated file.
 ///
 /// Only files with a link count above one are ever inserted, which on a real
 /// volume is a small minority, so one mutex costs nothing measurable.
 const LinkSet = struct {
-    mutex: sync.Mutex = .{},
-    seen_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    const Key = struct { dev: i32, id: u64 };
 
-    fn seen(self: *LinkSet, allocator: std.mem.Allocator, file_id: u64) bool {
+    mutex: sync.Mutex = .{},
+    seen_ids: std.AutoHashMapUnmanaged(Key, void) = .empty,
+
+    fn seen(self: *LinkSet, allocator: std.mem.Allocator, key: Key) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const gop = self.seen_ids.getOrPut(allocator, file_id) catch return false;
+        const gop = self.seen_ids.getOrPut(allocator, key) catch return false;
         return gop.found_existing;
     }
 
@@ -247,6 +258,13 @@ pub const Scanner = struct {
         if (drained) self.cond.broadcast();
     }
 
+    fn isExcluded(self: *const Scanner, name: []const u8) bool {
+        for (self.opts.exclude) |pattern| {
+            if (std.mem.eql(u8, name, pattern)) return true;
+        }
+        return false;
+    }
+
     fn push(self: *Scanner, children: []const u32) void {
         if (children.len == 0) return;
         self.mutex.lock();
@@ -314,13 +332,14 @@ fn scanDirectory(
     }
     defer _ = std.c.close(fd);
 
-    if (!self.opts.cross_mounts and index != tree.root) {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return;
-        if (@as(i32, @intCast(st.dev)) != tree.root_dev) {
-            tree.get(index).flags.mount_point = true;
-            return;
-        }
+    // One fstat per directory, needed for the mount check and to key hard
+    // links by volume. Negligible next to the bulk calls below.
+    var dir_stat: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &dir_stat) != 0) return;
+    const dev: i32 = @intCast(dir_stat.dev);
+    if (!self.opts.cross_mounts and index != tree.root and dev != tree.root_dev) {
+        tree.get(index).flags.mount_point = true;
+        return;
     }
 
     entries.clearRetainingCapacity();
@@ -388,7 +407,7 @@ fn scanDirectory(
             // totals answer "space recovered if this went away", as du does.
             var duplicate = false;
             if (link_count > 1 and kindOf(objtype) == .file) {
-                duplicate = self.links.seen(self.allocator, file_id);
+                duplicate = self.links.seen(self.allocator, .{ .dev = dev, .id = file_id });
             }
 
             const name_start = @as(isize, off_name_ref) + name_offset;
@@ -398,6 +417,7 @@ fn scanDirectory(
             // The name is NUL-terminated and `name_length` counts the terminator.
             const raw = record[start .. start + name_length - 1];
             if (raw.len == 0 or std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
+            if (self.isExcluded(raw)) continue;
 
             const interned = tree.internName(raw);
             const kind = kindOf(objtype);
@@ -641,3 +661,31 @@ test "hard links are counted once" {
 }
 
 extern "c" fn link(existing: [*:0]const u8, new_path: [*:0]const u8) c_int;
+
+test "excluded names are skipped" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.bin", .data = &[_]u8{0} ** 3000 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.bin", .data = &[_]u8{0} ** 5000 });
+    try tmp.dir.createDirPath(io, "Private");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Private/notes.txt", .data = &[_]u8{0} ** 9000 });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try testTmpPath(&tmp, &root_buf);
+
+    var tree = try Tree.init(std.testing.allocator);
+    defer tree.deinit();
+    var scanner = Scanner.init(std.testing.allocator, &tree, .{
+        .threads = 1,
+        .exclude = &.{ "secret.bin", "Private" },
+    });
+    defer scanner.deinit();
+    try scanner.start(root);
+    scanner.finish();
+
+    // Only the kept file remains, and the excluded subtree contributes nothing.
+    try std.testing.expectEqual(@as(u32, 1), tree.childCount(tree.root));
+    try std.testing.expectEqualStrings("keep.bin", tree.name(tree.sortedChild(tree.root, 0)));
+    try std.testing.expectEqual(@as(u64, 3000), tree.get(tree.root).logical);
+}

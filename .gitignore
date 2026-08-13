@@ -2,8 +2,12 @@
 zig-out/
 .zig-cache/
 
-# Rendered by --render / --snapshot
-*.png
+# Rendered by --render / --snapshot. Scoped to the root so docs/ can keep
+# committed images.
+/*.png
+/*.iconset/
+
+.idea
 
 # macOS
 .DS_Store

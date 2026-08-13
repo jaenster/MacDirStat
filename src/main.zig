@@ -9,6 +9,8 @@ const usage =
     \\    --render <out.png>             write the treemap to a PNG
     \\    --width N --height N           size of that PNG
     \\    --inside-bundles               descend into .app and other packages
+    \\    --exclude <name>             skip entries with this name (screenshots)
+    \\  macdirstat --demo                open the window on built-in sample data
     \\  macdirstat --snapshot <out.png>  capture the window, then quit
     \\    --snapshot-delay <seconds>   capture at a fixed delay instead of after the scan
     \\
@@ -22,6 +24,7 @@ const extensions = @import("extensions.zig");
 const treemap = @import("treemap.zig");
 const png = @import("png.zig");
 const ui = @import("ui.zig");
+const icon = @import("icon.zig");
 
 const Id = objc.Id;
 const msg = objc.msgSend;
@@ -43,6 +46,10 @@ pub fn main(init: std.process.Init) !void {
     var inside_bundles = false;
     var snapshot_path: ?[]const u8 = null;
     var snapshot_delay: f64 = 0;
+    var iconset_path: ?[]const u8 = null;
+    var use_demo = false;
+    var exclude: std.ArrayList([]const u8) = .empty;
+    defer exclude.deinit(init.gpa);
     var gui_path: ?[]const u8 = null;
     var width: u32 = 1180;
     var height: u32 = 420;
@@ -57,6 +64,12 @@ pub fn main(init: std.process.Init) !void {
             width = try std.fmt.parseInt(u32, args.next() orelse return error.MissingValue, 10);
         } else if (std.mem.eql(u8, arg, "--snapshot")) {
             snapshot_path = args.next() orelse return error.MissingPath;
+        } else if (std.mem.eql(u8, arg, "--exclude")) {
+            try exclude.append(init.gpa, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--demo")) {
+            use_demo = true;
+        } else if (std.mem.eql(u8, arg, "--make-icon")) {
+            iconset_path = args.next() orelse return error.MissingPath;
         } else if (std.mem.eql(u8, arg, "--snapshot-delay")) {
             snapshot_delay = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingValue);
         } else if (std.mem.eql(u8, arg, "--gui")) {
@@ -73,10 +86,12 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (iconset_path) |path| return icon.writeIconset(init.gpa, init.io, path);
+
     if (scan_path) |path| {
-        return runCli(init.gpa, init.io, path, want_tree, render_path, width, height, !inside_bundles);
+        return runCli(init.gpa, init.io, path, want_tree, render_path, width, height, !inside_bundles, exclude.items);
     }
-    try ui.run(init.gpa, gui_path, snapshot_path, snapshot_delay);
+    try ui.run(init.gpa, gui_path, snapshot_path, snapshot_delay, use_demo, exclude.items);
 }
 
 /// Headless scan, for checking totals against `du` and `find`.
@@ -89,11 +104,12 @@ fn runCli(
     width: u32,
     height: u32,
     bundles_opaque: bool,
+    exclude: []const []const u8,
 ) !void {
     var tree = try model.Tree.init(gpa);
     defer tree.deinit();
 
-    var scanner = scan.Scanner.init(gpa, &tree, .{});
+    var scanner = scan.Scanner.init(gpa, &tree, .{ .exclude = exclude });
     defer scanner.deinit();
 
     const timer = clock.Timer.start();
@@ -113,7 +129,23 @@ fn runCli(
     try w.print("physical  {s} ({d} bytes)\n", .{ format.bytes(root.physical, &physical), root.physical });
     try w.print("files     {d}\n", .{root.file_count});
     try w.print("dirs      {d}\n", .{root.dir_count});
-    try w.print("nodes     {d}\n", .{tree.nodes.count()});
+    const node_bytes = tree.nodes.count() * @sizeOf(model.Node);
+    const name_bytes = tree.names.count();
+    const order_bytes = tree.order.count() * @sizeOf(u32);
+    var nb: [32]u8 = undefined;
+    var mb: [32]u8 = undefined;
+    var ob: [32]u8 = undefined;
+    var tb: [32]u8 = undefined;
+    try w.print("nodes     {d} ({s} at {d} bytes each)\n", .{
+        tree.nodes.count(), format.bytes(node_bytes, &nb), @sizeOf(model.Node),
+    });
+    try w.print("names     {s} ({d:.1} bytes average)\n", .{
+        format.bytes(name_bytes, &mb),
+        if (tree.nodes.count() == 0) @as(f64, 0) else @as(f64, @floatFromInt(name_bytes)) /
+            @as(f64, @floatFromInt(tree.nodes.count())),
+    });
+    try w.print("order     {s}\n", .{format.bytes(order_bytes, &ob)});
+    try w.print("total     {s}\n", .{format.bytes(node_bytes + name_bytes + order_bytes, &tb)});
     try w.print("skipped   {d} unreadable\n", .{scanner.progress.unreadable.load(.acquire)});
     try w.print("elapsed   {d:.2} ms\n", .{@as(f64, @floatFromInt(elapsed_ns)) / 1e6});
     if (elapsed_ns > 0) {

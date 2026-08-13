@@ -8,4 +8,6 @@ test {
     _ = @import("extensions.zig");
     _ = @import("treemap.zig");
     _ = @import("png.zig");
+    _ = @import("demo.zig");
+    _ = @import("icon.zig");
 }

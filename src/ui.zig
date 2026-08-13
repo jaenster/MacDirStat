@@ -17,6 +17,7 @@ const extensions = @import("extensions.zig");
 const treemap = @import("treemap.zig");
 const format = @import("format.zig");
 const clock = @import("clock.zig");
+const demo = @import("demo.zig");
 
 const Id = objc.Id;
 const Sel = objc.Sel;
@@ -44,11 +45,59 @@ const tracking_mouse_entered_exited: NSUInteger = 0x01;
 const tracking_mouse_moved: NSUInteger = 0x02;
 const tracking_active_in_key_window: NSUInteger = 0x20;
 const tracking_in_visible_rect: NSUInteger = 0x200;
+const text_alignment_left: NSInteger = 0;
 const text_alignment_center: NSInteger = 1;
 const text_alignment_right: NSInteger = 2;
 const line_break_by_truncating_middle: NSUInteger = 5;
+const split_view_divider_thin: NSInteger = 2;
+const row_size_style_small: NSInteger = 1;
+/// NSTableViewFirstColumnOnlyAutoresizingStyle: spare width grows the first
+/// column instead of pushing the trailing ones out of view.
+const column_autoresizing_first_only: NSUInteger = 5;
+const level_indicator_continuous_capacity: NSUInteger = 1;
+const progress_style_spinning: NSUInteger = 1;
+const control_size_mini: NSUInteger = 2;
+const bitmap_file_type_png: NSUInteger = 4;
+/// NSAlertFirstButtonReturn.
+const alert_first_button: NSInteger = 1000;
 
-const status_height: f64 = 24;
+/// Window layout. Collected here because these are the numbers most likely to
+/// be adjusted, and hunting them through the construction code is tedious.
+const layout = struct {
+    const default_width: f64 = 1180;
+    const default_height: f64 = 820;
+    const min_width: f64 = 760;
+    const min_height: f64 = 520;
+    const status_height: f64 = 24;
+    /// Left margin of the status text when idle, and when the spinner shows.
+    const status_inset: f64 = 9;
+    const status_busy_inset: f64 = 28;
+    /// Widths of the two right-hand status panes, as WinDirStat divides them.
+    const status_size_pane: f64 = 210;
+    const status_memory_pane: f64 = 170;
+    /// Height of the upper pane (outline + extensions) as a fraction.
+    const top_fraction: f64 = 0.5;
+    /// Width of the outline within the upper pane, as a fraction.
+    const outline_fraction: f64 = 0.72;
+    const spinner_rect = CGRect{ .origin = .{ .x = 7, .y = 4 }, .size = .{ .width = 16, .height = 16 } };
+    const indent_per_level: f64 = 14;
+    const min_column_width: f64 = 40;
+    const placeholder_font_size: f64 = 14;
+    const placeholder_box_height: f64 = 68;
+};
+
+/// Timings, in seconds.
+const timing = struct {
+    /// How often the scan is polled from the main thread.
+    const tick: f64 = 0.1;
+    /// Redraw the growing tree every Nth tick. Every tick would spend more time
+    /// laying out the map than the walk spends reading the disk.
+    const redraw_every_ticks: u32 = 3;
+    /// Delay before offering the folder chooser, so the window is up first.
+    const chooser_delay: f64 = 0.25;
+    /// Run-loop turns to allow for layout before a snapshot is taken.
+    const snapshot_settle: f64 = 0.6;
+};
 
 // ---------------------------------------------------------------------------
 // CoreGraphics
@@ -133,6 +182,8 @@ const State = struct {
     ext_table: Id = null,
     map_view: Id = null,
     status: Id = null,
+    status_size: Id = null,
+    status_memory: Id = null,
     spinner: Id = null,
     delegate: Id = null,
 
@@ -147,6 +198,8 @@ const State = struct {
     /// When set, capture this many seconds after launch instead of waiting for
     /// the scan to finish, so the in-progress state can be inspected too.
     snapshot_delay: f64 = 0,
+    /// Entry names the scan skips; see `scan.Options.exclude`.
+    exclude: []const []const u8 = &.{},
 
     fn hasTree(self: *const State) bool {
         return self.tree != null and self.tree.?.root != model.none;
@@ -168,8 +221,15 @@ pub fn run(
     initial_path: ?[]const u8,
     snapshot_path: ?[]const u8,
     snapshot_delay: f64,
+    use_demo: bool,
+    exclude: []const []const u8,
 ) !void {
-    state = .{ .gpa = gpa, .snapshot_path = snapshot_path, .snapshot_delay = snapshot_delay };
+    state = .{
+        .gpa = gpa,
+        .snapshot_path = snapshot_path,
+        .snapshot_delay = snapshot_delay,
+        .exclude = exclude,
+    };
 
     const pool = objc.AutoreleasePool.begin();
     defer pool.end();
@@ -191,7 +251,7 @@ pub fn run(
         objc.getClass("NSTimer"),
         "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
         .{
-            @as(f64, 0.1),
+            timing.tick,
             state.delegate,
             objc.sel("tick:"),
             @as(Id, null),
@@ -202,11 +262,13 @@ pub fn run(
 
     if (state.snapshot_path != null and state.snapshot_delay > 0) scheduleSnapshot(state.snapshot_delay);
 
-    if (initial_path) |path| {
+    if (use_demo) {
+        startDemo();
+    } else if (initial_path) |path| {
         startScan(path);
     } else if (state.snapshot_path != null) {
         // Nothing to scan, so capture the empty state instead.
-        scheduleSnapshot(0.6);
+        scheduleSnapshot(timing.snapshot_settle);
     } else {
         // The app does nothing until something is chosen, so ask once the
         // window is on screen rather than presenting an empty grid.
@@ -214,7 +276,7 @@ pub fn run(
             Id,
             objc.getClass("NSTimer"),
             "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-            .{ @as(f64, 0.25), state.delegate, objc.sel("openFolder:"), @as(Id, null), false },
+            .{ timing.chooser_delay, state.delegate, objc.sel("openFolder:"), @as(Id, null), false },
         );
     }
 
@@ -270,13 +332,13 @@ fn registerClasses() void {
 
 fn buildWindow() void {
     const win = msg(Id, objc.alloc("NSWindow"), "initWithContentRect:styleMask:backing:defer:", .{
-        CGRect.make(0, 0, 1180, 820),
+        CGRect.make(0, 0, layout.default_width, layout.default_height),
         style_titled | style_closable | style_miniaturizable | style_resizable,
         backing_buffered,
         false,
     });
     msg(void, win, "setTitle:", .{objc.str("MacDirStat")});
-    msg(void, win, "setMinSize:", .{CGSize{ .width = 760, .height = 520 }});
+    msg(void, win, "setMinSize:", .{CGSize{ .width = layout.min_width, .height = layout.min_height }});
     msg(void, win, "center", .{});
     state.window = win;
 
@@ -284,15 +346,23 @@ fn buildWindow() void {
     const bounds = msg(CGRect, content, "bounds", .{});
 
     // Status line pinned to the bottom.
-    const status_frame = CGRect.make(0, 0, bounds.size.width, status_height);
+    // Three panes, as WinDirStat divides its status bar: state on the left,
+    // then the total, then the program's own memory use.
+    const panes = bounds.size.width - layout.status_size_pane - layout.status_memory_pane;
+    const status_frame = CGRect.make(
+        layout.status_inset,
+        0,
+        panes - layout.status_inset,
+        layout.status_height,
+    );
     const spinner = msg(Id, objc.alloc("NSProgressIndicator"), "initWithFrame:", .{
-        CGRect.make(7, 4, 16, 16),
+        layout.spinner_rect,
     });
     // Total work is unknowable until the walk finishes, so an indeterminate
     // spinner is the honest indicator; the live counts carry the detail.
-    msg(void, spinner, "setStyle:", .{@as(NSUInteger, 1)});
+    msg(void, spinner, "setStyle:", .{progress_style_spinning});
     msg(void, spinner, "setIndeterminate:", .{true});
-    msg(void, spinner, "setControlSize:", .{@as(NSUInteger, 2)});
+    msg(void, spinner, "setControlSize:", .{control_size_mini});
     msg(void, spinner, "setDisplayedWhenStopped:", .{false});
     msg(void, spinner, "setAutoresizingMask:", .{view_max_y_margin});
     const status = msg(Id, objc.alloc("NSTextField"), "initWithFrame:", .{status_frame});
@@ -303,35 +373,49 @@ fn buildWindow() void {
         msg(Id, objc.getClass("NSColor"), "controlBackgroundColor", .{}),
     });
     msg(void, status, "setSelectable:", .{false});
-    msg(void, status, "setAlignment:", .{@as(NSInteger, 0)});
+    msg(void, status, "setAlignment:", .{text_alignment_left});
     msg(void, status, "setAutoresizingMask:", .{view_width_sizable | view_max_y_margin});
     msg(void, content, "addSubview:", .{status});
     msg(void, content, "addSubview:", .{spinner});
     state.status = status;
     state.spinner = spinner;
-    setStatus("Ready — File ▸ Open Folder… to choose something to measure.");
+
+    state.status_size = addStatusPane(content, CGRect.make(
+        panes,
+        0,
+        layout.status_size_pane,
+        layout.status_height,
+    ));
+    state.status_memory = addStatusPane(content, CGRect.make(
+        panes + layout.status_size_pane,
+        0,
+        layout.status_memory_pane,
+        layout.status_height,
+    ));
+    setStatus("Ready");
+    refreshStatusPanes();
 
     // Everything else fills the space above it.
     const split_frame = CGRect.make(
         0,
-        status_height,
+        layout.status_height,
         bounds.size.width,
-        bounds.size.height - status_height,
+        bounds.size.height - layout.status_height,
     );
     const outer = msg(Id, objc.alloc("NSSplitView"), "initWithFrame:", .{split_frame});
     msg(void, outer, "setVertical:", .{false});
-    msg(void, outer, "setDividerStyle:", .{@as(NSInteger, 2)});
+    msg(void, outer, "setDividerStyle:", .{split_view_divider_thin});
     msg(void, outer, "setAutoresizingMask:", .{view_width_sizable | view_height_sizable});
     msg(void, content, "addSubview:", .{outer});
 
-    const top_height = split_frame.size.height * 0.5;
+    const top_height = split_frame.size.height * layout.top_fraction;
     const inner = msg(Id, objc.alloc("NSSplitView"), "initWithFrame:", .{
         CGRect.make(0, 0, split_frame.size.width, top_height),
     });
     msg(void, inner, "setVertical:", .{true});
-    msg(void, inner, "setDividerStyle:", .{@as(NSInteger, 2)});
+    msg(void, inner, "setDividerStyle:", .{split_view_divider_thin});
 
-    const tree_width = split_frame.size.width * 0.72;
+    const tree_width = split_frame.size.width * layout.outline_fraction;
     msg(void, inner, "addSubview:", .{buildOutline(CGRect.make(0, 0, tree_width, top_height))});
     msg(void, inner, "addSubview:", .{buildExtensionList(CGRect.make(
         0,
@@ -349,6 +433,69 @@ fn buildWindow() void {
     state.map_view = map;
 
     msg(void, win, "makeKeyAndOrderFront:", .{@as(Id, null)});
+}
+
+/// A right-hand status pane: same background as the main one, with a hairline
+/// separating it.
+fn addStatusPane(content: Id, frame: CGRect) Id {
+    const box = msg(Id, objc.alloc("NSBox"), "initWithFrame:", .{frame});
+    msg(void, box, "setBoxType:", .{@as(NSUInteger, 4)}); // NSBoxCustom
+    msg(void, box, "setBorderType:", .{@as(NSUInteger, 0)}); // NSNoBorder
+    msg(void, box, "setTitlePosition:", .{@as(NSUInteger, 0)}); // NSNoTitle
+    msg(void, box, "setFillColor:", .{
+        msg(Id, objc.getClass("NSColor"), "controlBackgroundColor", .{}),
+    });
+    msg(void, box, "setAutoresizingMask:", .{view_min_x_margin | view_max_y_margin});
+
+    const label = msg(Id, objc.alloc("NSTextField"), "initWithFrame:", .{
+        CGRect.make(10, 3, frame.size.width - 16, layout.status_height - 6),
+    });
+    msg(void, label, "setEditable:", .{false});
+    msg(void, label, "setBordered:", .{false});
+    msg(void, label, "setDrawsBackground:", .{false});
+    msg(void, label, "setSelectable:", .{false});
+    msg(void, label, "setStringValue:", .{objc.str("")});
+    msg(void, box, "addSubview:", .{label});
+    msg(void, content, "addSubview:", .{box});
+    return label;
+}
+
+fn setPane(field: Id, text: []const u8) void {
+    if (field == null) return;
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrintZ(&buf, "{s}", .{text}) catch return;
+    msg(void, field, "setStringValue:", .{objc.str(line)});
+}
+
+/// Resident set size, which is what WinDirStat's third pane reports.
+fn residentBytes() u64 {
+    var usage: std.c.rusage = undefined;
+    if (std.c.getrusage(std.c.rusage.SELF, &usage) != 0) return 0;
+    // ru_maxrss is already in bytes on Darwin, unlike Linux.
+    return @intCast(usage.maxrss);
+}
+
+fn refreshStatusPanes() void {
+    var buf: [128]u8 = undefined;
+    var size_buf: [32]u8 = undefined;
+
+    if (state.hasTree()) {
+        const totals = state.treePtr().totalsOf(state.tree.?.root);
+        const shown = switch (state.metric) {
+            .physical => totals.physical,
+            .logical => totals.logical,
+        };
+        const label = if (state.metric == .physical) "On Disk" else "Logical";
+        setPane(state.status_size, std.fmt.bufPrint(&buf, "{s}: \u{03a3} {s}", .{
+            label, format.bytes(shown, &size_buf),
+        }) catch "");
+    } else {
+        setPane(state.status_size, "On Disk: \u{03a3} 0 B");
+    }
+
+    setPane(state.status_memory, std.fmt.bufPrint(&buf, "Memory Usage: {s}", .{
+        format.bytes(residentBytes(), &size_buf),
+    }) catch "");
 }
 
 fn installTracking(view: Id) void {
@@ -394,11 +541,9 @@ fn buildOutline(frame: CGRect) Id {
     const outline = msg(Id, objc.alloc("NSOutlineView"), "initWithFrame:", .{frame});
     msg(void, outline, "setAllowsColumnResizing:", .{true});
     msg(void, outline, "setUsesAlternatingRowBackgroundColors:", .{true});
-    msg(void, outline, "setRowSizeStyle:", .{@as(NSInteger, 1)});
-    msg(void, outline, "setIndentationPerLevel:", .{@as(f64, 14)});
-    // NSTableViewFirstColumnOnlyAutoresizingStyle: spare width grows the name
-    // column rather than pushing the trailing columns out of view.
-    msg(void, outline, "setColumnAutoresizingStyle:", .{@as(NSUInteger, 5)});
+    msg(void, outline, "setRowSizeStyle:", .{row_size_style_small});
+    msg(void, outline, "setIndentationPerLevel:", .{layout.indent_per_level});
+    msg(void, outline, "setColumnAutoresizingStyle:", .{column_autoresizing_first_only});
 
     var name_column: Id = null;
     for (outline_columns) |spec| {
@@ -406,7 +551,7 @@ fn buildOutline(frame: CGRect) Id {
             columnIdentifier(spec.id),
         });
         msg(void, column, "setWidth:", .{spec.width});
-        msg(void, column, "setMinWidth:", .{@as(f64, 40)});
+        msg(void, column, "setMinWidth:", .{layout.min_column_width});
         const header = msg(Id, column, "headerCell", .{});
         msg(void, header, "setStringValue:", .{objc.str(spec.title)});
         if (spec.right) {
@@ -415,7 +560,7 @@ fn buildOutline(frame: CGRect) Id {
             msg(void, cell, "setAlignment:", .{text_alignment_right});
         }
         if (std.mem.eql(u8, spec.id, "bar")) {
-            const level = msg(Id, msg(Id, objc.getClass("NSLevelIndicatorCell"), "alloc", .{}), "initWithLevelIndicatorStyle:", .{@as(NSUInteger, 1)});
+            const level = msg(Id, msg(Id, objc.getClass("NSLevelIndicatorCell"), "alloc", .{}), "initWithLevelIndicatorStyle:", .{level_indicator_continuous_capacity});
             msg(void, level, "setMinValue:", .{@as(f64, 0)});
             msg(void, level, "setMaxValue:", .{@as(f64, 1)});
             msg(void, column, "setDataCell:", .{level});
@@ -455,8 +600,8 @@ fn buildExtensionList(frame: CGRect) Id {
 
     const table = msg(Id, objc.alloc("NSTableView"), "initWithFrame:", .{frame});
     msg(void, table, "setUsesAlternatingRowBackgroundColors:", .{true});
-    msg(void, table, "setRowSizeStyle:", .{@as(NSInteger, 1)});
-    msg(void, table, "setColumnAutoresizingStyle:", .{@as(NSUInteger, 5)});
+    msg(void, table, "setRowSizeStyle:", .{row_size_style_small});
+    msg(void, table, "setColumnAutoresizingStyle:", .{column_autoresizing_first_only});
 
     for (ext_columns) |spec| {
         const column = msg(Id, objc.alloc("NSTableColumn"), "initWithIdentifier:", .{columnIdentifier(spec.id)});
@@ -550,7 +695,7 @@ fn startScan(path: []const u8) void {
     const gpa = state.gpa;
     state.tree = model.Tree.init(gpa) catch return;
     const scanner = gpa.create(scan.Scanner) catch return;
-    scanner.* = scan.Scanner.init(gpa, &state.tree.?, .{});
+    scanner.* = scan.Scanner.init(gpa, &state.tree.?, .{ .exclude = state.exclude });
     state.scanner = scanner;
     state.scan_done.store(false, .release);
     state.phase = .scanning;
@@ -572,6 +717,19 @@ fn startScan(path: []const u8) void {
     setStatus("Measuring…");
     msg(void, state.map_view, "setNeedsDisplay:", .{true});
     updateWindowTitle();
+}
+
+/// Load the built-in synthetic tree instead of measuring anything.
+fn startDemo() void {
+    releaseScan();
+    state.tree = model.Tree.init(state.gpa) catch return;
+    demo.build(state.treePtr()) catch {
+        setStatus("Could not build the demo tree.");
+        return;
+    };
+    state.scan_ms = 0;
+    finishScan();
+    setStatus("Demonstration data — nothing on this machine was measured.");
 }
 
 fn watchScan(scanner: *scan.Scanner) void {
@@ -622,8 +780,9 @@ fn finishScan() void {
     msg(void, state.map_view, "setNeedsDisplay:", .{true});
     updateWindowTitle();
     reportTotals();
+    refreshStatusPanes();
 
-    if (state.snapshot_path != null and state.snapshot_delay == 0) scheduleSnapshot(0.6);
+    if (state.snapshot_path != null and state.snapshot_delay == 0) scheduleSnapshot(timing.snapshot_settle);
 }
 
 /// Give AppKit a few run-loop turns to lay out and draw before capturing.
@@ -635,8 +794,6 @@ fn scheduleSnapshot(delay: f64) void {
         .{ delay, state.delegate, objc.sel("captureSnapshot:"), @as(Id, null), false },
     );
 }
-
-const bitmap_file_type_png: NSUInteger = 4;
 
 fn onCaptureSnapshot(_: Id, _: Sel, _: Id) callconv(.c) void {
     const path = state.snapshot_path orelse return;
@@ -660,17 +817,18 @@ fn reportTotals() void {
     var logical_buf: [32]u8 = undefined;
     var physical_buf: [32]u8 = undefined;
     var text: [512]u8 = undefined;
-    const line = std.fmt.bufPrintZ(&text, "{d} files in {d} folders  ·  {s} on disk  ·  {s} logical  ·  scanned in {d:.1} s", .{
+    const line = std.fmt.bufPrintZ(&text, "Ready — {d} files in {d} folders, {s} logical, scanned in {d:.1} s", .{
         root.files,
         root.dirs,
-        format.bytes(root.physical, &physical_buf),
         format.bytes(root.logical, &logical_buf),
         state.scan_ms / 1000.0,
     }) catch return;
+    _ = &physical_buf;
     setStatus(line);
 }
 
-/// Show or hide the busy indicator, and shift the status text clear of it.
+/// Show or hide the busy indicator, moving the text aside to make room rather
+/// than padding every message with spaces.
 fn setBusy(busy: bool) void {
     if (state.spinner == null) return;
     if (busy) {
@@ -678,14 +836,19 @@ fn setBusy(busy: bool) void {
     } else {
         msg(void, state.spinner, "stopAnimation:", .{@as(Id, null)});
     }
+    if (state.status == null) return;
+    var frame = msg(CGRect, state.status, "frame", .{});
+    const inset: f64 = if (busy) layout.status_busy_inset else layout.status_inset;
+    const right = frame.origin.x + frame.size.width;
+    frame.origin.x = inset;
+    frame.size.width = right - inset;
+    msg(void, state.status, "setFrame:", .{frame});
 }
 
-/// All status text is indented past the spinner, so messages do not shift
-/// sideways depending on whether a scan happens to be running.
 fn setStatus(text: []const u8) void {
     if (state.status == null) return;
     var buf: [2560]u8 = undefined;
-    const line = std.fmt.bufPrintZ(&buf, "      {s}", .{text}) catch return;
+    const line = std.fmt.bufPrintZ(&buf, "{s}", .{text}) catch return;
     msg(void, state.status, "setStringValue:", .{objc.str(line)});
 }
 
@@ -746,11 +909,12 @@ fn onTick(_: Id, _: Sel, _: Id) callconv(.c) void {
                 @as(f64, @floatFromInt(clock.nanos() -| state.scan_started_ns)) / 1e9,
             }) catch return;
             setStatus(line);
+            refreshStatusPanes();
 
             // Redraw the partial tree a few times a second. Every tick would
             // spend more time laying out the map than walking the disk.
             state.ticks += 1;
-            if (state.ticks % 3 == 0) {
+            if (state.ticks % timing.redraw_every_ticks == 0) {
                 state.map_dirty = true;
                 msg(void, state.outline, "reloadData", .{});
                 if (state.tree) |*t| {
@@ -822,6 +986,7 @@ fn onToggleMetric(_: Id, _: Sel, _: Id) callconv(.c) void {
         msg(void, state.ext_table, "reloadData", .{});
     }
     state.map_dirty = true;
+    refreshStatusPanes();
     msg(void, state.map_view, "setNeedsDisplay:", .{true});
     setStatus(if (state.metric == .physical)
         "Sizing by physical size — what the volume actually gives up."
@@ -867,8 +1032,7 @@ fn onMoveToTrash(_: Id, _: Sel, _: Id) callconv(.c) void {
     msg(void, alert, "setInformativeText:", .{objc.str("The scan will not update until you rescan.")});
     _ = msg(Id, alert, "addButtonWithTitle:", .{objc.str("Move to Trash")});
     _ = msg(Id, alert, "addButtonWithTitle:", .{objc.str("Cancel")});
-    // 1000 is the first button.
-    if (msg(NSInteger, alert, "runModal", .{}) != 1000) return;
+    if (msg(NSInteger, alert, "runModal", .{}) != alert_first_button) return;
 
     const url = msg(Id, objc.getClass("NSURL"), "fileURLWithPath:", .{objc.strLen(path)});
     const manager = msg(Id, objc.getClass("NSFileManager"), "defaultManager", .{});
@@ -1132,7 +1296,7 @@ fn drawPlaceholder(bounds: CGRect) void {
     msg(void, style, "setAlignment:", .{text_alignment_center});
     const attrs = msg(Id, objc.getClass("NSMutableDictionary"), "dictionary", .{});
     msg(void, attrs, "setObject:forKey:", .{
-        msg(Id, objc.getClass("NSFont"), "systemFontOfSize:", .{@as(f64, 14)}),
+        msg(Id, objc.getClass("NSFont"), "systemFontOfSize:", .{layout.placeholder_font_size}),
         objc.str("NSFont"),
     });
     msg(void, attrs, "setObject:forKey:", .{
@@ -1141,7 +1305,12 @@ fn drawPlaceholder(bounds: CGRect) void {
     });
     msg(void, attrs, "setObject:forKey:", .{ style, objc.str("NSParagraphStyle") });
 
-    const box = CGRect.make(0, bounds.size.height / 2 - 34, bounds.size.width, 68);
+    const box = CGRect.make(
+        0,
+        bounds.size.height / 2 - layout.placeholder_box_height / 2,
+        bounds.size.width,
+        layout.placeholder_box_height,
+    );
     msg(void, objc.str(message), "drawInRect:withAttributes:", .{ box, attrs });
     objc.release(style);
 }
