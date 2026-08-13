@@ -44,6 +44,7 @@ const tracking_mouse_entered_exited: NSUInteger = 0x01;
 const tracking_mouse_moved: NSUInteger = 0x02;
 const tracking_active_in_key_window: NSUInteger = 0x20;
 const tracking_in_visible_rect: NSUInteger = 0x200;
+const text_alignment_center: NSInteger = 1;
 const text_alignment_right: NSInteger = 2;
 const line_break_by_truncating_middle: NSUInteger = 5;
 
@@ -90,6 +91,8 @@ extern "c" fn CGContextSetRGBStrokeColor(ctx: CGContextRef, r: f64, g: f64, b: f
 extern "c" fn CGContextSetLineWidth(ctx: CGContextRef, w: f64) void;
 extern "c" fn CGContextStrokeRect(ctx: CGContextRef, rect: CGRect) void;
 extern "c" fn CGContextSetInterpolationQuality(ctx: CGContextRef, q: i32) void;
+extern "c" fn CGContextSetRGBFillColor(ctx: CGContextRef, r: f64, g: f64, b: f64, a: f64) void;
+extern "c" fn CGContextFillRect(ctx: CGContextRef, rect: CGRect) void;
 
 /// kCGImageAlphaNoneSkipLast: our buffer carries no meaningful alpha.
 const alpha_none_skip_last: u32 = 5;
@@ -187,7 +190,21 @@ pub fn run(gpa: std.mem.Allocator, initial_path: ?[]const u8, snapshot_path: ?[]
     );
     _ = timer;
 
-    if (initial_path) |path| startScan(path);
+    if (initial_path) |path| {
+        startScan(path);
+    } else if (state.snapshot_path != null) {
+        // Nothing to scan, so capture the empty state instead.
+        scheduleSnapshot(0.6);
+    } else {
+        // The app does nothing until something is chosen, so ask once the
+        // window is on screen rather than presenting an empty grid.
+        _ = msg(
+            Id,
+            objc.getClass("NSTimer"),
+            "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+            .{ @as(f64, 0.25), state.delegate, objc.sel("openFolder:"), @as(Id, null), false },
+        );
+    }
 
     msg(void, app, "activateIgnoringOtherApps:", .{true});
     msg(void, app, "run", .{});
@@ -573,15 +590,17 @@ fn finishScan() void {
     updateWindowTitle();
     reportTotals();
 
-    if (state.snapshot_path != null) {
-        // Give AppKit a couple of run-loop turns to lay out and draw first.
-        _ = msg(
-            Id,
-            objc.getClass("NSTimer"),
-            "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-            .{ @as(f64, 0.6), state.delegate, objc.sel("captureSnapshot:"), @as(Id, null), false },
-        );
-    }
+    if (state.snapshot_path != null) scheduleSnapshot(0.6);
+}
+
+/// Give AppKit a few run-loop turns to lay out and draw before capturing.
+fn scheduleSnapshot(delay: f64) void {
+    _ = msg(
+        Id,
+        objc.getClass("NSTimer"),
+        "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+        .{ delay, state.delegate, objc.sel("captureSnapshot:"), @as(Id, null), false },
+    );
 }
 
 const bitmap_file_type_png: NSUInteger = 4;
@@ -674,6 +693,7 @@ fn onTick(_: Id, _: Sel, _: Id) callconv(.c) void {
                 format.bytes(scanner.progress.bytes.load(.monotonic), &size_buf),
             }) catch return;
             setStatus(line);
+            msg(void, state.map_view, "setNeedsDisplay:", .{true});
         },
         .idle, .ready => {},
     }
@@ -963,7 +983,13 @@ fn mapDrawRect(view: Id, _: Sel, _: CGRect) callconv(.c) void {
     const ctx = msg(CGContextRef, gc, "CGContext", .{});
     if (ctx == null) return;
 
+    // Paint the ground unconditionally. Skipping this leaves the pane showing
+    // whatever the window server had there, which reads as a broken white slab.
+    CGContextSetRGBFillColor(ctx, 0.102, 0.110, 0.125, 1);
+    CGContextFillRect(ctx, bounds);
+
     if (!state.hasTree() or state.phase != .ready) {
+        drawPlaceholder(bounds);
         return;
     }
 
@@ -987,6 +1013,31 @@ fn mapDrawRect(view: Id, _: Sel, _: CGRect) callconv(.c) void {
     CGContextRestoreGState(ctx);
 
     highlightSelection(ctx, canvas, bounds);
+}
+
+/// What the map pane says before there is a map.
+fn drawPlaceholder(bounds: CGRect) void {
+    const message: [:0]const u8 = switch (state.phase) {
+        .scanning => "Measuring…",
+        else => "Nothing measured yet.\n\nFile ▸ Open Folder…  (⌘O)      or      Scan Home Folder  (⌘H)",
+    };
+
+    const style = objc.new("NSMutableParagraphStyle");
+    msg(void, style, "setAlignment:", .{text_alignment_center});
+    const attrs = msg(Id, objc.getClass("NSMutableDictionary"), "dictionary", .{});
+    msg(void, attrs, "setObject:forKey:", .{
+        msg(Id, objc.getClass("NSFont"), "systemFontOfSize:", .{@as(f64, 14)}),
+        objc.str("NSFont"),
+    });
+    msg(void, attrs, "setObject:forKey:", .{
+        msg(Id, objc.getClass("NSColor"), "secondaryLabelColor", .{}),
+        objc.str("NSColor"),
+    });
+    msg(void, attrs, "setObject:forKey:", .{ style, objc.str("NSParagraphStyle") });
+
+    const box = CGRect.make(0, bounds.size.height / 2 - 34, bounds.size.width, 68);
+    msg(void, objc.str(message), "drawInRect:withAttributes:", .{ box, attrs });
+    objc.release(style);
 }
 
 fn ensureCanvas(px_w: u32, px_h: u32) void {
