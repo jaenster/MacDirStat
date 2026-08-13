@@ -132,6 +132,7 @@ const State = struct {
     ext_table: Id = null,
     map_view: Id = null,
     status: Id = null,
+    spinner: Id = null,
     delegate: Id = null,
 
     map_image: CGImageRef = null,
@@ -142,6 +143,9 @@ const State = struct {
     /// a process may always render its own views, with no screen-recording
     /// permission involved.
     snapshot_path: ?[]const u8 = null,
+    /// When set, capture this many seconds after launch instead of waiting for
+    /// the scan to finish, so the in-progress state can be inspected too.
+    snapshot_delay: f64 = 0,
 
     fn hasTree(self: *const State) bool {
         return self.tree != null and self.tree.?.root != model.none;
@@ -158,8 +162,13 @@ var state: State = undefined;
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn run(gpa: std.mem.Allocator, initial_path: ?[]const u8, snapshot_path: ?[]const u8) !void {
-    state = .{ .gpa = gpa, .snapshot_path = snapshot_path };
+pub fn run(
+    gpa: std.mem.Allocator,
+    initial_path: ?[]const u8,
+    snapshot_path: ?[]const u8,
+    snapshot_delay: f64,
+) !void {
+    state = .{ .gpa = gpa, .snapshot_path = snapshot_path, .snapshot_delay = snapshot_delay };
 
     const pool = objc.AutoreleasePool.begin();
     defer pool.end();
@@ -189,6 +198,8 @@ pub fn run(gpa: std.mem.Allocator, initial_path: ?[]const u8, snapshot_path: ?[]
         },
     );
     _ = timer;
+
+    if (state.snapshot_path != null and state.snapshot_delay > 0) scheduleSnapshot(state.snapshot_delay);
 
     if (initial_path) |path| {
         startScan(path);
@@ -273,6 +284,16 @@ fn buildWindow() void {
 
     // Status line pinned to the bottom.
     const status_frame = CGRect.make(0, 0, bounds.size.width, status_height);
+    const spinner = msg(Id, objc.alloc("NSProgressIndicator"), "initWithFrame:", .{
+        CGRect.make(7, 4, 16, 16),
+    });
+    // Total work is unknowable until the walk finishes, so an indeterminate
+    // spinner is the honest indicator; the live counts carry the detail.
+    msg(void, spinner, "setStyle:", .{@as(NSUInteger, 1)});
+    msg(void, spinner, "setIndeterminate:", .{true});
+    msg(void, spinner, "setControlSize:", .{@as(NSUInteger, 2)});
+    msg(void, spinner, "setDisplayedWhenStopped:", .{false});
+    msg(void, spinner, "setAutoresizingMask:", .{view_max_y_margin});
     const status = msg(Id, objc.alloc("NSTextField"), "initWithFrame:", .{status_frame});
     msg(void, status, "setEditable:", .{false});
     msg(void, status, "setBordered:", .{false});
@@ -281,10 +302,13 @@ fn buildWindow() void {
         msg(Id, objc.getClass("NSColor"), "controlBackgroundColor", .{}),
     });
     msg(void, status, "setSelectable:", .{false});
-    msg(void, status, "setStringValue:", .{objc.str("  Ready — File ▸ Open Folder… to choose something to measure.")});
+    msg(void, status, "setAlignment:", .{@as(NSInteger, 0)});
     msg(void, status, "setAutoresizingMask:", .{view_width_sizable | view_max_y_margin});
     msg(void, content, "addSubview:", .{status});
+    msg(void, content, "addSubview:", .{spinner});
     state.status = status;
+    state.spinner = spinner;
+    setStatus("Ready — File ▸ Open Folder… to choose something to measure.");
 
     // Everything else fills the space above it.
     const split_frame = CGRect.make(
@@ -539,7 +563,10 @@ fn startScan(path: []const u8) void {
         return;
     };
     state.watcher = std.Thread.spawn(.{}, watchScan, .{scanner}) catch null;
-    setStatus("Scanning…");
+    setBusy(true);
+    setStatus("Measuring…");
+    msg(void, state.map_view, "setNeedsDisplay:", .{true});
+    updateWindowTitle();
 }
 
 fn watchScan(scanner: *scan.Scanner) void {
@@ -577,6 +604,7 @@ fn finishScan() void {
     }
     state.table = extensions.build(gpa, state.treePtr(), state.bundles_opaque) catch null;
     state.phase = .ready;
+    setBusy(false);
     state.map_root = state.tree.?.root;
     state.selected = state.tree.?.root;
     state.map_dirty = true;
@@ -590,7 +618,7 @@ fn finishScan() void {
     updateWindowTitle();
     reportTotals();
 
-    if (state.snapshot_path != null) scheduleSnapshot(0.6);
+    if (state.snapshot_path != null and state.snapshot_delay == 0) scheduleSnapshot(0.6);
 }
 
 /// Give AppKit a few run-loop turns to lay out and draw before capturing.
@@ -637,15 +665,32 @@ fn reportTotals() void {
     setStatus(line);
 }
 
-fn setStatus(text: [:0]const u8) void {
+/// Show or hide the busy indicator, and shift the status text clear of it.
+fn setBusy(busy: bool) void {
+    if (state.spinner == null) return;
+    if (busy) {
+        msg(void, state.spinner, "startAnimation:", .{@as(Id, null)});
+    } else {
+        msg(void, state.spinner, "stopAnimation:", .{@as(Id, null)});
+    }
+}
+
+/// All status text is indented past the spinner, so messages do not shift
+/// sideways depending on whether a scan happens to be running.
+fn setStatus(text: []const u8) void {
     if (state.status == null) return;
-    msg(void, state.status, "setStringValue:", .{objc.str(text)});
+    var buf: [2560]u8 = undefined;
+    const line = std.fmt.bufPrintZ(&buf, "      {s}", .{text}) catch return;
+    msg(void, state.status, "setStringValue:", .{objc.str(line)});
 }
 
 fn updateWindowTitle() void {
     if (!state.hasTree()) return;
     var buf: [1024]u8 = undefined;
-    const title = std.fmt.bufPrintZ(&buf, "MacDirStat — {s}", .{state.tree.?.root_path}) catch return;
+    const prefix = if (state.phase == .scanning) "Measuring " else "";
+    const title = std.fmt.bufPrintZ(&buf, "MacDirStat — {s}{s}", .{
+        prefix, state.tree.?.root_path,
+    }) catch return;
     msg(void, state.window, "setTitle:", .{objc.str(title)});
 }
 
@@ -687,10 +732,11 @@ fn onTick(_: Id, _: Sel, _: Id) callconv(.c) void {
             const scanner = state.scanner orelse return;
             var buf: [256]u8 = undefined;
             var size_buf: [32]u8 = undefined;
-            const line = std.fmt.bufPrintZ(&buf, "Scanning…  {d} folders, {d} files, {s}", .{
+            const line = std.fmt.bufPrintZ(&buf, "Measuring…   {d} folders   ·   {d} files   ·   {s}   ·   {d:.0} s", .{
                 scanner.progress.dirs.load(.monotonic),
                 scanner.progress.files.load(.monotonic),
                 format.bytes(scanner.progress.bytes.load(.monotonic), &size_buf),
+                @as(f64, @floatFromInt(clock.nanos() -| state.scan_started_ns)) / 1e9,
             }) catch return;
             setStatus(line);
             msg(void, state.map_view, "setNeedsDisplay:", .{true});
@@ -1017,9 +1063,24 @@ fn mapDrawRect(view: Id, _: Sel, _: CGRect) callconv(.c) void {
 
 /// What the map pane says before there is a map.
 fn drawPlaceholder(bounds: CGRect) void {
+    var buf: [512]u8 = undefined;
+    var size_buf: [32]u8 = undefined;
+    const idle_message = "Nothing measured yet.\n\nFile ▸ Open Folder…  (⌘O)      or      Scan Home Folder  (⌘H)";
     const message: [:0]const u8 = switch (state.phase) {
-        .scanning => "Measuring…",
-        else => "Nothing measured yet.\n\nFile ▸ Open Folder…  (⌘O)      or      Scan Home Folder  (⌘H)",
+        .scanning => blk: {
+            const scanner = state.scanner orelse break :blk "Measuring…";
+            break :blk std.fmt.bufPrintZ(
+                &buf,
+                "Measuring {s}…\n\n{d} folders   ·   {d} files   ·   {s} so far",
+                .{
+                    if (state.tree) |t| std.fs.path.basename(t.root_path) else "",
+                    scanner.progress.dirs.load(.monotonic),
+                    scanner.progress.files.load(.monotonic),
+                    format.bytes(scanner.progress.bytes.load(.monotonic), &size_buf),
+                },
+            ) catch "Measuring…";
+        },
+        else => idle_message,
     };
 
     const style = objc.new("NSMutableParagraphStyle");

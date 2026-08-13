@@ -10,6 +10,7 @@ const usage =
     \\    --width N --height N           size of that PNG
     \\    --inside-bundles               descend into .app and other packages
     \\  macdirstat --snapshot <out.png>  capture the window, then quit
+    \\    --snapshot-delay <seconds>   capture at a fixed delay instead of after the scan
     \\
 ;
 const objc = @import("objc.zig");
@@ -41,6 +42,7 @@ pub fn main(init: std.process.Init) !void {
     var want_tree = false;
     var inside_bundles = false;
     var snapshot_path: ?[]const u8 = null;
+    var snapshot_delay: f64 = 0;
     var gui_path: ?[]const u8 = null;
     var width: u32 = 1180;
     var height: u32 = 420;
@@ -55,6 +57,8 @@ pub fn main(init: std.process.Init) !void {
             width = try std.fmt.parseInt(u32, args.next() orelse return error.MissingValue, 10);
         } else if (std.mem.eql(u8, arg, "--snapshot")) {
             snapshot_path = args.next() orelse return error.MissingPath;
+        } else if (std.mem.eql(u8, arg, "--snapshot-delay")) {
+            snapshot_delay = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingValue);
         } else if (std.mem.eql(u8, arg, "--gui")) {
             gui_path = args.next() orelse return error.MissingPath;
         } else if (std.mem.eql(u8, arg, "--inside-bundles")) {
@@ -72,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     if (scan_path) |path| {
         return runCli(init.gpa, init.io, path, want_tree, render_path, width, height, !inside_bundles);
     }
-    try ui.run(init.gpa, gui_path, snapshot_path);
+    try ui.run(init.gpa, gui_path, snapshot_path, snapshot_delay);
 }
 
 /// Headless scan, for checking totals against `du` and `find`.
