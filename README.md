@@ -2,10 +2,14 @@
 
 # MacDirStat
 
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/MHK2Dg9)
+
 Disk usage as a treemap, in the shape of [WinDirStat](https://windirstat.net/) —
 a directory outline, an extension list, and a cushioned treemap that share a
 selection. Written in Zig, talking to AppKit through the Objective-C runtime
 directly: no Swift, no Xcode project, no dependencies.
+
+If MacDirStat is useful to you, you can [sponsor the work](https://github.com/sponsors/jaenster).
 
 ![The window, measuring a stand-in home folder](docs/screenshot.png)
 
@@ -15,9 +19,18 @@ zig build run
 
 ## Installing
 
-Download the zip from [Releases](../../releases), unzip, and move
-**MacDirStat.app** to your Applications folder. Then clear the quarantine flag
-macOS puts on anything downloaded:
+```
+curl -fsSL https://raw.githubusercontent.com/jaenster/MacDirStat/main/tools/install.sh | bash
+```
+
+That fetches the latest release, checks it against the SHA-256 published beside
+it, installs **MacDirStat.app** into `/Applications`, and clears the quarantine
+flag. `PREFIX=~/Applications` installs somewhere else; passing a version
+(`| bash -s v0.1.0`) installs that one instead of the newest.
+
+Or by hand: download the zip from [Releases](../../releases), unzip, move the
+app to your Applications folder, and clear the quarantine flag macOS puts on
+anything downloaded:
 
 ```
 xattr -dr com.apple.quarantine /Applications/MacDirStat.app

@@ -43,6 +43,11 @@ jobs:
 
       - run: zig version
 
+      # The install script is what people pipe into a shell, so a broken one is
+      # worse than a broken build.
+      - name: Shell scripts parse
+        run: for f in tools/*.sh; do bash -n "$f"; done
+
       - name: Unit tests
         run: zig build test --summary all
 
