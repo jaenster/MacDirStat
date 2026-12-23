@@ -6,6 +6,8 @@ const usage =
     \\  macdirstat [folder]              open the window, optionally scanning a folder
     \\  macdirstat --scan <folder>       scan headlessly and print totals
     \\    --tree                         also print the largest entries
+    \\    --json                         print the scan as JSON instead
+    \\    --depth N --top N              levels, and entries per folder, in the JSON
     \\    --render <out.png>             write the treemap to a PNG
     \\    --width N --height N           size of that PNG
     \\    --inside-bundles               descend into .app and other packages
@@ -40,6 +42,7 @@ fn rss() u64 {
     return info.resident_size;
 }
 const extensions = @import("extensions.zig");
+const json = @import("json.zig");
 const treemap = @import("treemap.zig");
 const png = @import("png.zig");
 const ui = @import("ui.zig");
@@ -62,6 +65,8 @@ pub fn main(init: std.process.Init) !void {
     var scan_path: ?[]const u8 = null;
     var render_path: ?[]const u8 = null;
     var want_tree = false;
+    var want_json = false;
+    var json_opts: json.Options = .{};
     var inside_bundles = false;
     var snapshot_path: ?[]const u8 = null;
     var snapshot_delay: f64 = 0;
@@ -77,6 +82,12 @@ pub fn main(init: std.process.Init) !void {
             scan_path = args.next() orelse return error.MissingPath;
         } else if (std.mem.eql(u8, arg, "--tree")) {
             want_tree = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            want_json = true;
+        } else if (std.mem.eql(u8, arg, "--depth")) {
+            json_opts.depth = try std.fmt.parseInt(u32, args.next() orelse return error.MissingValue, 10);
+        } else if (std.mem.eql(u8, arg, "--top")) {
+            json_opts.top = try std.fmt.parseInt(u32, args.next() orelse return error.MissingValue, 10);
         } else if (std.mem.eql(u8, arg, "--render")) {
             render_path = args.next() orelse return error.MissingPath;
         } else if (std.mem.eql(u8, arg, "--width")) {
@@ -108,7 +119,7 @@ pub fn main(init: std.process.Init) !void {
     if (iconset_path) |path| return icon.writeIconset(init.gpa, init.io, path);
 
     if (scan_path) |path| {
-        return runCli(init.gpa, init.io, path, want_tree, render_path, width, height, !inside_bundles, exclude.items);
+        return runCli(init.gpa, init.io, path, want_tree, if (want_json) json_opts else null, render_path, width, height, !inside_bundles, exclude.items);
     }
     try ui.run(init.gpa, gui_path, snapshot_path, snapshot_delay, use_demo, exclude.items);
 }
@@ -119,6 +130,7 @@ fn runCli(
     io: std.Io,
     path: []const u8,
     want_tree: bool,
+    json_opts: ?json.Options,
     render_path: ?[]const u8,
     width: u32,
     height: u32,
@@ -141,7 +153,10 @@ fn runCli(
     const root = tree.get(tree.root);
     var out_buf: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    const w = &stdout.interface;
+    // With --json the document has stdout to itself, so the report goes nowhere.
+    var discard_buf: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buf);
+    const w = if (json_opts == null) &stdout.interface else &discard.writer;
 
     var logical: [32]u8 = undefined;
     var physical: [32]u8 = undefined;
@@ -232,7 +247,13 @@ fn runCli(
         try w.writeAll("\n");
         try printTree(&tree, tree.root, 0, w);
     }
-    try w.flush();
+    if (json_opts) |opts| {
+        var full = opts;
+        full.bundles_opaque = bundles_opaque;
+        full.unreadable = scanner.progress.unreadable.load(.acquire);
+        try json.write(&stdout.interface, &tree, &table, full);
+    }
+    try stdout.interface.flush();
 }
 
 fn printTree(tree: *const model.Tree, index: u32, depth: u32, w: *std.Io.Writer) !void {

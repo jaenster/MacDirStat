@@ -6,6 +6,7 @@ test {
     _ = @import("scan.zig");
     _ = @import("format.zig");
     _ = @import("extensions.zig");
+    _ = @import("json.zig");
     _ = @import("treemap.zig");
     _ = @import("png.zig");
     _ = @import("demo.zig");

@@ -143,11 +143,25 @@ still completes, and the status line says how many folders were skipped.
 
 ```
 macdirstat --scan ~/Projects --tree
+macdirstat --scan ~/Projects --json --depth 3 --top 20
 macdirstat --scan ~/Projects --render map.png --width 1600 --height 600
 ```
 
 `--scan` prints totals and the ranked extensions; `--render` writes the treemap
 to a PNG without opening a window.
+
+`--json` prints the same scan as one JSON document, for scripts:
+
+```
+macdirstat --scan ~/Projects --json | jq -r '.tree.children[] | "\(.physical)\t\(.name)"'
+```
+
+Sizes are bytes, entries come largest first. `--depth` is how many levels below
+the folder to include (default 2) and `--top` how many entries to list per folder
+and how many extensions (default 12). `items` is a folder's real number of
+children, so a list that was cut short shows. `unreadable` at the top counts the
+folders that could not be opened; when it is not zero, the totals are too low.
+Packages stay closed unless `--inside-bundles` is given.
 
 ## How it is put together
 
@@ -158,6 +172,7 @@ to a PNG without opening a window.
 | `scan.zig` | parallel `getattrlistbulk` walk |
 | `treemap.zig` | squarified layout and cushion shading, into an RGBA buffer |
 | `extensions.zig` | per-extension totals and colour ranking |
+| `json.zig` | the `--json` document |
 | `ui.zig` | AppKit windows, views, and the delegate trampolines |
 | `png.zig`, `icon.zig` | PNG writer; the app icon, drawn by the renderer itself |
 
